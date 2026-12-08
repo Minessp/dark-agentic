@@ -50,21 +50,21 @@ export const listVideos = () => invoke<Video[]>("list_videos");
 export const fileUrl = (path: string, v?: number | string) => convertFileSrc(path) + (v ? `?v=${v}` : "");
 
 export const input =
-  "w-full rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] outline-none placeholder:text-mute/50 focus:border-chroma/70 disabled:opacity-50";
+  "w-full min-w-0 rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] text-fg outline-none transition-colors placeholder:text-mute/85 focus:border-ember disabled:opacity-50";
 
 type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "outline"; busy?: boolean };
 
 export function Button({ variant = "outline", busy, children, className = "", disabled, ...rest }: BtnProps) {
   const look = {
-    primary: "bg-chroma text-ink font-medium hover:brightness-110",
-    outline: "border border-line text-white/90 hover:bg-raised",
-    ghost: "text-mute hover:text-white hover:bg-raised/60",
+    primary: "bg-ember text-ink font-semibold hover:brightness-110",
+    outline: "border border-line bg-panel text-fg/90 hover:border-mute/45 hover:bg-raised hover:text-fg",
+    ghost: "text-mute hover:bg-raised/70 hover:text-fg",
   }[variant];
   return (
     <button
       {...rest}
       disabled={disabled || busy}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] transition disabled:opacity-40 ${look} ${className}`}
+      className={`ui-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] disabled:opacity-40 ${look} ${className}`}
     >
       {busy && <Loader2 size={14} className="animate-spin" />}
       {children}
@@ -74,23 +74,35 @@ export function Button({ variant = "outline", busy, children, className = "", di
 
 export function Header({ title, sub, children }: { title: string; sub?: string; children?: ReactNode }) {
   return (
-    <header className="flex items-end justify-between gap-4 border-b border-line px-7 pt-6 pb-4">
+    <header className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3 border-b border-line px-4 pt-5 pb-4 sm:px-6 lg:px-7">
       <div className="min-w-0">
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        {sub && <p className="mt-0.5 text-[13px] text-mute">{sub}</p>}
+        <h1 className="font-display text-[22px] font-semibold leading-tight tracking-[-0.02em] text-fg">{title}</h1>
+        {sub && <p className="mt-1 text-[13px] text-mute">{sub}</p>}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      {children && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{children}</div>}
     </header>
   );
 }
 
+export function SectionHeading({ children, className = "" }: { children: ReactNode; className?: string }) {
+  return <h2 className={`text-[13px] font-medium text-mute ${className}`}>{children}</h2>;
+}
+
 export function ErrorNote({ error }: { error: unknown }) {
   if (!error) return null;
-  return <p className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[13px] text-danger select-text">{String(error)}</p>;
+  return (
+    <p role="alert" className="break-words rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[13px] text-danger select-text">
+      {String(error)}
+    </p>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {
-  return <div className="grid place-items-center px-8 py-24 text-center text-[13px] leading-relaxed text-mute">{children}</div>;
+  return (
+    <div role="status" className="grid place-items-center px-6 py-16 text-center text-[13px] leading-relaxed text-mute sm:py-24">
+      {children}
+    </div>
+  );
 }
 
 export const STATUS_LABEL: Record<Video["status"], string> = {

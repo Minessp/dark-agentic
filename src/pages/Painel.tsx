@@ -32,13 +32,17 @@ export default function Painel() {
   return (
     <div className="flex h-full flex-col">
       <Header title="Painel" sub="Últimos 28 dias, todos os canais conectados.">
-        <Button onClick={() => sync.mutate()} busy={sync.isPending}><RefreshCw size={14} /> Sincronizar</Button>
+        <Button onClick={() => sync.mutate()} busy={sync.isPending}>
+          <RefreshCw size={14} /> Sincronizar
+        </Button>
       </Header>
-      <div className="flex-1 overflow-y-auto px-7 py-6">
-        <ErrorNote error={sync.error} />
-        {!!sync.data?.length && <ErrorNote error={sync.data.join("\n")} />}
-        <div className="mb-8 grid grid-cols-4 gap-3">
-          <Tile label="Receita estimada" value={usd(sum("revenue"))} />
+      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 lg:px-7 lg:py-6">
+        <div className="space-y-2">
+          <ErrorNote error={sync.error} />
+          {!!sync.data?.length && <ErrorNote error={sync.data.join("\n")} />}
+        </div>
+        <div className="mb-8 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Tile label="Receita estimada" value={usd(sum("revenue"))} accent />
           <Tile label="Views" value={fmt(sum("views"))} />
           <Tile label="Horas assistidas" value={fmt(Math.round(sum("watch_hours")))} />
           <Tile label="Inscritos ganhos" value={fmt(sum("subs_gained"))} />
@@ -46,8 +50,10 @@ export default function Painel() {
         {rows.length === 0 ? (
           <Empty>Conecte um canal em Canais e clique em Sincronizar.</Empty>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(380px,1fr))] gap-4">
-            {rows.map((r) => <ChannelCard key={r.id} s={r} />)}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-[repeat(auto-fill,minmax(320px,1fr))]">
+            {rows.map((r) => (
+              <ChannelCard key={r.id} s={r} />
+            ))}
           </div>
         )}
       </div>
@@ -55,11 +61,13 @@ export default function Painel() {
   );
 }
 
-function Tile({ label, value }: { label: string; value: string }) {
+function Tile({ label, value, accent = false }: { label: string; value: string; accent?: boolean }) {
   return (
-    <div className="rounded-lg border border-line bg-panel px-4 py-3">
+    <div className="rounded-lg border border-line bg-panel px-4 py-3.5">
       <div className="text-[12px] text-mute">{label}</div>
-      <div className="mt-1 text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
+      <div className={`mt-1 truncate text-2xl font-semibold tracking-[-0.02em] tabular-nums ${accent ? "text-ember" : "text-fg"}`}>
+        {value}
+      </div>
     </div>
   );
 }
@@ -67,15 +75,22 @@ function Tile({ label, value }: { label: string; value: string }) {
 function ChannelCard({ s }: { s: Stats }) {
   return (
     <article className="rounded-lg border border-line bg-panel p-4">
-      <div className="mb-3 flex items-baseline justify-between gap-2">
-        <h3 className="truncate text-[14px] font-medium">{s.name}</h3>
-        <span className="shrink-0 text-[12px] text-mute">{s.subscribers != null ? `${fmt(s.subscribers)} inscritos` : "sem dados"}</span>
+      <div className="mb-3.5 flex items-baseline justify-between gap-2">
+        <h3 className="truncate text-[14.5px] font-semibold text-fg">{s.name}</h3>
+        <span className="shrink-0 font-mono text-[11.5px] text-mute tabular-nums">
+          {s.subscribers != null ? `${fmt(s.subscribers)} inscritos` : "sem dados"}
+        </span>
       </div>
-      <dl className="mb-4 grid grid-cols-4 gap-2 text-[12px]">
-        {[["Views", fmt(s.views)], ["Horas", fmt(Math.round(s.watch_hours))], ["Receita", usd(s.revenue)], ["Agendados", String(s.scheduled)]].map(([k, v]) => (
-          <div key={k}>
-            <dt className="text-mute">{k}</dt>
-            <dd className="text-[14px] tabular-nums">{v}</dd>
+      <dl className="mb-4 grid grid-cols-2 gap-3 text-[12px] sm:grid-cols-4">
+        {[
+          ["Views", fmt(s.views)],
+          ["Horas", fmt(Math.round(s.watch_hours))],
+          ["Receita", usd(s.revenue)],
+          ["Agendados", String(s.scheduled)],
+        ].map(([k, v]) => (
+          <div key={k} className="min-w-0">
+            <dt className="text-[11px] text-mute">{k}</dt>
+            <dd className="truncate font-mono text-[13.5px] font-medium text-fg tabular-nums">{v}</dd>
           </div>
         ))}
       </dl>
@@ -92,16 +107,18 @@ function DailyViews({ daily }: { daily: Stats["daily"] }) {
   const h = hover != null ? daily[hover] : null;
   return (
     <figure>
-      <figcaption className="mb-1 flex justify-between text-[11px] text-mute tabular-nums">
+      <figcaption className="mb-1.5 flex justify-between font-mono text-[11px] text-mute tabular-nums">
         <span>Views por dia</span>
-        <span>{h ? `${new Date(h[0] + "T12:00").toLocaleDateString("pt-BR", { day: "2-digit", month: "short" })}: ${fmt(h[1])} views` : `máx. ${fmt(max)}`}</span>
+        <span>
+          {h ? `${new Date(h[0] + "T12:00").toLocaleDateString("pt-BR", { day: "2-digit", month: "short" })}: ${fmt(h[1])} views` : `máx. ${fmt(max)}`}
+        </span>
       </figcaption>
       <div className="flex h-24 items-end gap-[2px] border-b border-line" onMouseLeave={() => setHover(null)}>
         {daily.map(([day, views], i) => (
           <div key={day} className="flex h-full flex-1 items-end" onMouseEnter={() => setHover(i)} aria-label={`${day}: ${views} views`}>
             <div
-              className={`w-full rounded-t-[4px] ${hover === i ? "brightness-125" : ""}`}
-              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "var(--color-chroma)" }}
+              className={`w-full rounded-t-[3px] transition-[filter] ${hover === i ? "brightness-125" : "opacity-90"}`}
+              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "var(--color-ember)" }}
             />
           </div>
         ))}
