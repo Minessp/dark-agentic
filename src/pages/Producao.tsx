@@ -67,7 +67,7 @@ function NewVideo({ onDone }: { onDone: () => void }) {
       </label>
       <Button variant="primary" busy={create.isPending} disabled={mold === ""}>Produzir</Button>
       <Button type="button" variant="ghost" onClick={onDone}>Cancelar</Button>
-      {create.error && <p className="w-full text-[12px] text-ember">{String(create.error)}</p>}
+      {create.error && <p className="w-full text-[12px] text-danger">{String(create.error)}</p>}
     </form>
   );
 }
@@ -86,16 +86,16 @@ function Row({ v, active, onClick }: { v: Video; active: boolean; onClick: () =>
             {v.format === "short" ? "Short" : "Long"} · {v.mold_name ?? "sem molde"}{v.channel_name ? ` · ${v.channel_name}` : ""}
           </div>
           {v.status === "failed" ? (
-            <div className="truncate text-[12px] text-ember">{v.error}</div>
+            <div className="truncate text-[12px] text-danger">{v.error}</div>
           ) : v.progress ? (
             <div className="truncate text-[12px] text-mute">{v.progress}</div>
           ) : null}
         </div>
         <div className="flex w-40 shrink-0 flex-col items-end gap-1.5">
-          <span className={`text-[12px] ${v.status === "ready" ? "text-emerald-400" : v.status === "failed" ? "text-ember" : "text-white/80"}`}>{STATUS_LABEL[v.status]}</span>
+          <span className={`text-[12px] ${v.status === "ready" ? "text-emerald-400" : v.status === "failed" ? "text-danger" : "text-white/80"}`}>{STATUS_LABEL[v.status]}</span>
           <div className="flex w-full gap-0.5">
             {STEPS.map((s, i) => (
-              <span key={s} className={`h-1 flex-1 rounded-full ${v.status === "ready" || i < idx ? "bg-emerald-500/70" : i === idx ? "animate-pulse bg-ember" : "bg-line"}`} />
+              <span key={s} className={`h-1 flex-1 rounded-full ${v.status === "ready" || i < idx ? "bg-emerald-500/70" : i === idx ? "animate-pulse bg-chroma" : "bg-line"}`} />
             ))}
           </div>
         </div>
@@ -130,7 +130,7 @@ function Detail({ v, onClose }: { v: Video; onClose: () => void }) {
       {v.thumb && <img src={fileUrl(v.thumb)} className="w-full rounded-md" alt="Thumbnail" />}
       <ErrorNote error={v.status === "failed" ? v.error : null} />
       <label className="flex flex-col gap-1 text-[12px] text-mute">
-        Título <span className={title.length > 100 ? "text-ember" : ""}>{title.length}/100</span>
+        Título <span className={title.length > 100 ? "text-danger" : ""}>{title.length}/100</span>
         <input className={input} value={title} onChange={(e) => setTitle(e.target.value)} />
       </label>
       <label className="flex flex-col gap-1 text-[12px] text-mute">

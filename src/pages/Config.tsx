@@ -128,7 +128,7 @@ function Keys() {
           </button>
           <Button variant="primary" busy={save.isPending}>Salvar chaves</Button>
         </div>
-        {save.error && <p className="col-span-2 text-[12px] text-ember">{String(save.error)}</p>}
+        {save.error && <p className="col-span-2 text-[12px] text-danger">{String(save.error)}</p>}
       </form>
     </section>
   );
@@ -186,7 +186,7 @@ function Row({ t }: { t: ToolStatus }) {
 
   return (
     <div className="flex items-center gap-3 px-4 py-3">
-      <span className={`grid size-5 place-items-center rounded-full ${ready ? "bg-emerald-500/15 text-emerald-400" : "bg-ember/15 text-ember"}`}>
+      <span className={`grid size-5 place-items-center rounded-full ${ready ? "bg-emerald-500/15 text-emerald-400" : "bg-danger/15 text-danger"}`}>
         {ready ? <Check size={12} strokeWidth={3} /> : <X size={12} strokeWidth={3} />}
       </span>
       <div className="min-w-0 flex-1">
@@ -196,7 +196,7 @@ function Row({ t }: { t: ToolStatus }) {
         </div>
       </div>
       {installed && t.logged_in !== null && (
-        <span className={`text-[12px] ${t.logged_in ? "text-emerald-400" : "text-ember"}`}>{t.logged_in ? "logado" : "sem login"}</span>
+        <span className={`text-[12px] ${t.logged_in ? "text-emerald-400" : "text-danger"}`}>{t.logged_in ? "logado" : "sem login"}</span>
       )}
       {hint && (
         <button

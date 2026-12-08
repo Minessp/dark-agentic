@@ -61,7 +61,7 @@ function Card({ idea, molds, onProduced }: { idea: Idea; molds: Mold[]; onProduc
       <button onClick={() => openUrl(`https://www.youtube.com/watch?v=${idea.video_id}`)} className="relative aspect-video bg-raised">
         <img src={`https://i.ytimg.com/vi/${idea.video_id}/mqdefault.jpg`} className="size-full object-cover" alt="" loading="lazy" />
         {x != null && (
-          <span className={`absolute top-2 left-2 rounded px-1.5 py-0.5 font-mono text-[12px] font-semibold ${hot ? "bg-ember text-ink" : "bg-black/70 text-white"}`}>
+          <span className={`absolute top-2 left-2 rounded px-1.5 py-0.5 font-mono text-[12px] font-semibold ${hot ? "bg-chroma text-ink" : "bg-black/70 text-white"}`}>
             {x.toFixed(1)}x
           </span>
         )}
@@ -78,7 +78,7 @@ function Card({ idea, molds, onProduced }: { idea: Idea; molds: Mold[]; onProduc
             <Wand2 size={13} /> Produzir
           </Button>
         </div>
-        {produce.error && <p className="text-[12px] text-ember">{String(produce.error)}</p>}
+        {produce.error && <p className="text-[12px] text-danger">{String(produce.error)}</p>}
       </div>
     </article>
   );

@@ -50,13 +50,13 @@ export const listVideos = () => invoke<Video[]>("list_videos");
 export const fileUrl = (path: string, v?: number | string) => convertFileSrc(path) + (v ? `?v=${v}` : "");
 
 export const input =
-  "w-full rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] outline-none placeholder:text-mute/50 focus:border-mute/60 disabled:opacity-50";
+  "w-full rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] outline-none placeholder:text-mute/50 focus:border-chroma/70 disabled:opacity-50";
 
 type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "outline"; busy?: boolean };
 
 export function Button({ variant = "outline", busy, children, className = "", disabled, ...rest }: BtnProps) {
   const look = {
-    primary: "bg-ember text-ink font-medium hover:brightness-110",
+    primary: "bg-chroma text-ink font-medium hover:brightness-110",
     outline: "border border-line text-white/90 hover:bg-raised",
     ghost: "text-mute hover:text-white hover:bg-raised/60",
   }[variant];
@@ -86,7 +86,7 @@ export function Header({ title, sub, children }: { title: string; sub?: string; 
 
 export function ErrorNote({ error }: { error: unknown }) {
   if (!error) return null;
-  return <p className="rounded-md border border-ember/30 bg-ember/10 px-3 py-2 text-[13px] text-ember select-text">{String(error)}</p>;
+  return <p className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[13px] text-danger select-text">{String(error)}</p>;
 }
 
 export function Empty({ children }: { children: ReactNode }) {

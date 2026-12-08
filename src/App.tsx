@@ -51,7 +51,8 @@ export default function App() {
     <div className="flex h-full">
       <nav className="flex w-52 shrink-0 flex-col gap-0.5 border-r border-line bg-panel p-3">
         <div className="mb-5 px-2 pt-1 text-[15px] font-semibold tracking-tight">
-          Dark<span className="text-ember">Hub</span>
+          <span aria-hidden className="mr-2 inline-block size-2 translate-y-[-1px] rounded-[2px] bg-chroma" />
+          Dark Hub
         </div>
         {PAGES.map((p, i) => (
           <button
@@ -61,7 +62,7 @@ export default function App() {
               p.id === page ? "bg-raised text-white" : "text-mute hover:bg-raised/60 hover:text-white"
             }`}
           >
-            <p.icon size={16} strokeWidth={1.75} className={p.id === page ? "text-ember" : ""} />
+            <p.icon size={16} strokeWidth={1.75} className={p.id === page ? "text-chroma" : ""} />
             <span className="flex-1">{p.label}</span>
             <kbd className="font-mono text-[10px] text-mute/60 opacity-0 group-hover:opacity-100">^{i + 1}</kbd>
           </button>

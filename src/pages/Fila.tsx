@@ -69,10 +69,10 @@ function ReadyRow({ v, slot }: { v: Video; slot: string }) {
       <div className="min-w-0 flex-1">
         <div className="truncate text-[13px]">{v.title}</div>
         <div className="text-[12px] text-mute">
-          {v.format === "short" ? "Short" : "Long"} · {v.channel_name ?? <span className="text-ember">molde sem canal</span>}
+          {v.format === "short" ? "Short" : "Long"} · {v.channel_name ?? <span className="text-danger">molde sem canal</span>}
         </div>
         {(v.progress || v.error || publish.error) && (
-          <div className={`truncate text-[12px] ${v.error || publish.error ? "text-ember" : "text-mute"}`}>{String(publish.error ?? v.error ?? v.progress)}</div>
+          <div className={`truncate text-[12px] ${v.error || publish.error ? "text-danger" : "text-mute"}`}>{String(publish.error ?? v.error ?? v.progress)}</div>
         )}
       </div>
       <input type="datetime-local" className={`${input} w-48`} value={at} onChange={(e) => setAt(e.target.value)} disabled={uploading} />

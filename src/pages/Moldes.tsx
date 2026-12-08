@@ -59,7 +59,7 @@ export default function Moldes() {
       <aside className="flex w-72 shrink-0 flex-col border-r border-line">
         <div className="flex items-center justify-between px-4 pt-5 pb-3">
           <h1 className="text-[15px] font-semibold tracking-tight">Moldes</h1>
-          <button onClick={() => setEdit({ ...EMPTY })} className="flex items-center gap-1 rounded-md bg-ember px-2 py-1 text-[12px] font-medium text-ink">
+          <button onClick={() => setEdit({ ...EMPTY })} className="flex items-center gap-1 rounded-md bg-chroma px-2 py-1 text-[12px] font-medium text-ink">
             <Plus size={13} strokeWidth={2.5} /> Molde
           </button>
         </div>
@@ -110,7 +110,7 @@ function Group({ title, children, onDelete }: { title: string; children: ReactNo
       <div className="flex items-center px-3 py-1 text-[11px] font-medium text-mute">
         <span className="flex-1 truncate">{title}</span>
         {onDelete && (
-          <button onClick={onDelete} aria-label={`Excluir ${title}`} className="opacity-0 group-hover/g:opacity-100 hover:text-ember">
+          <button onClick={onDelete} aria-label={`Excluir ${title}`} className="opacity-0 group-hover/g:opacity-100 hover:text-danger">
             <Trash2 size={12} />
           </button>
         )}
@@ -143,15 +143,15 @@ function Editor({ mold, channels, onSaved, onDeleted }: { mold: Mold; channels: 
         <input value={m.name} onChange={(e) => set("name")(e.target.value)} placeholder="Nome do molde" autoFocus={!m.id}
           className="min-w-0 flex-1 bg-transparent text-xl font-semibold tracking-tight outline-none placeholder:text-mute/40" />
         {m.id > 0 && (
-          <button type="button" onClick={() => confirm("Excluir este molde?") && del.mutate()} className="rounded-md p-1.5 text-mute hover:text-ember" aria-label="Excluir molde">
+          <button type="button" onClick={() => confirm("Excluir este molde?") && del.mutate()} className="rounded-md p-1.5 text-mute hover:text-danger" aria-label="Excluir molde">
             <Trash2 size={16} />
           </button>
         )}
-        <button disabled={!m.name.trim() || save.isPending} className="rounded-md bg-ember px-4 py-1.5 text-[13px] font-medium text-ink disabled:opacity-40">
+        <button disabled={!m.name.trim() || save.isPending} className="rounded-md bg-chroma px-4 py-1.5 text-[13px] font-medium text-ink disabled:opacity-40">
           {save.isPending ? "Salvando…" : "Salvar"}
         </button>
       </div>
-      {(save.error || del.error) && <p className="mb-4 text-[13px] text-ember">{String(save.error ?? del.error)}</p>}
+      {(save.error || del.error) && <p className="mb-4 text-[13px] text-danger">{String(save.error ?? del.error)}</p>}
 
       <div className="grid grid-cols-2 gap-4">
         <Field label="Canal">
@@ -174,7 +174,7 @@ function Editor({ mold, channels, onSaved, onDeleted }: { mold: Mold; channels: 
           <div className="grid grid-cols-3 gap-2">
             {STYLES.map((s) => (
               <button type="button" key={s.id} onClick={() => set("style")(s.id)}
-                className={`rounded-md border px-3 py-2 text-left text-[12px] ${m.style === s.id ? "border-ember/60 bg-ember/10 text-white" : "border-line text-mute hover:text-white"}`}>
+                className={`rounded-md border px-3 py-2 text-left text-[12px] ${m.style === s.id ? "border-chroma/60 bg-chroma/10 text-white" : "border-line text-mute hover:text-white"}`}>
                 {s.label}
               </button>
             ))}

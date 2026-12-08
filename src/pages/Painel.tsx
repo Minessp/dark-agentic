@@ -101,7 +101,7 @@ function DailyViews({ daily }: { daily: Stats["daily"] }) {
           <div key={day} className="flex h-full flex-1 items-end" onMouseEnter={() => setHover(i)} aria-label={`${day}: ${views} views`}>
             <div
               className={`w-full rounded-t-[4px] ${hover === i ? "brightness-125" : ""}`}
-              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "#e8743b" }}
+              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "var(--color-chroma)" }}
             />
           </div>
         ))}

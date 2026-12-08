@@ -111,7 +111,7 @@ export default function Chat() {
   return (
     <div className="relative flex h-full">
       {dragging && (
-        <div className="pointer-events-none absolute inset-3 z-10 grid place-items-center rounded-xl border-2 border-dashed border-ember/60 bg-ink/80 text-[14px] text-white">
+        <div className="pointer-events-none absolute inset-3 z-10 grid place-items-center rounded-xl border-2 border-dashed border-chroma/60 bg-ink/80 text-[14px] text-white">
           Solte para anexar
         </div>
       )}
@@ -134,7 +134,7 @@ export default function Chat() {
                 <span className="truncate text-[11px] text-mute">{PROVIDER_LABEL[c.provider]}</span>
               </button>
               {c.running ? (
-                <Loader2 size={13} className="shrink-0 animate-spin text-ember" aria-label="Respondendo" />
+                <Loader2 size={13} className="shrink-0 animate-spin text-chroma" aria-label="Respondendo" />
               ) : (
                 <button onClick={() => remove(c)} aria-label={`Apagar ${c.title}`} className="shrink-0 text-mute opacity-0 hover:text-white group-hover:opacity-100 focus:opacity-100">
                   <Trash2 size={13} />
@@ -212,7 +212,7 @@ export default function Chat() {
                   {m.error === "Interrompido" ? (
                     <span className="text-[12px] text-mute">Interrompido por você</span>
                   ) : (
-                    m.error && <div className="rounded-md border border-ember/30 bg-ember/10 px-3 py-2 text-[13px] text-ember select-text">{m.error}</div>
+                    m.error && <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[13px] text-danger select-text">{m.error}</div>
                   )}
                 </div>
               ),
@@ -260,7 +260,7 @@ export default function Chat() {
                 disabled={!input.trim()}
                 aria-label={running ? "Adicionar à fila" : "Enviar"}
                 title={running ? "Adicionar à fila" : "Enviar"}
-                className="grid size-8 place-items-center rounded-lg bg-ember text-ink disabled:opacity-30"
+                className="grid size-8 place-items-center rounded-lg bg-chroma text-ink disabled:opacity-30"
               >
                 {running ? <ListPlus size={16} /> : <ArrowUp size={16} strokeWidth={2.5} />}
               </button>

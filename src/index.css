@@ -1,24 +1,80 @@
 @import "tailwindcss";
+@import "@fontsource-variable/schibsted-grotesk";
 
+/* Video-suite palette: cool graphite surfaces, chroma-key blue as the single accent.
+   Success stays emerald and errors get their own red, so the accent never means "status". */
 @theme {
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Schibsted Grotesk Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
-  --color-ink: #0b0b0d;
-  --color-panel: #131316;
-  --color-raised: #1a1a1f;
-  --color-line: #26262d;
-  --color-mute: #8b8b96;
-  --color-ember: #e8743b;
+  --color-ink: #0e1116;
+  --color-panel: #141820;
+  --color-raised: #1c212b;
+  --color-line: #29303c;
+  --color-mute: #8a93a5;
+  --color-chroma: #4a8cff;
+  --color-danger: #f0616d;
 }
 
-html, body, #root { height: 100%; }
-body {
-  margin: 0;
-  background: var(--color-ink);
-  color: #e7e7ea;
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
+/* In the base layer so utility classes (outline-none, padding…) still win. */
+@layer base {
+  html {
+    color-scheme: dark; /* native pickers, date popups and option lists follow the theme */
+    accent-color: var(--color-chroma);
+  }
+  html, body, #root { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--color-ink);
+    color: #e6e9ef;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  ::selection { background: color-mix(in oklab, var(--color-chroma) 40%, transparent); }
+  :focus-visible { outline: 2px solid var(--color-chroma); outline-offset: 2px; }
+
+  /* Scrollbars: thin, rounded, visible only as much as needed. */
+  * { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
+  *:hover { scrollbar-color: #3a4352 transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-line);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background-color: #3a4352; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+
+  /* Native controls in the app's own style. */
+  select {
+    appearance: none;
+    padding-right: 1.9rem !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%238a93a5' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.6rem center;
+    cursor: pointer;
+  }
+  option, optgroup { background: var(--color-panel); color: #e6e9ef; }
+  input[type="checkbox"], input[type="radio"] { width: 15px; height: 15px; cursor: pointer; }
+  input[type="datetime-local"], input[type="date"], input[type="time"] { font-variant-numeric: tabular-nums; }
+  ::-webkit-calendar-picker-indicator { opacity: 0.55; cursor: pointer; }
+    /* Suggestion lists (input + datalist) get the same chevron as selects. */
+    input[list]::-webkit-calendar-picker-indicator {
+      appearance: none;
+      color: transparent;
+      background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%238a93a5' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E") no-repeat center;
+      opacity: 1;
+    }
+    ::-webkit-resizer {
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' stroke='%238a93a5' stroke-width='1.2' stroke-linecap='round'%3E%3Cpath d='M7 1 1 7M7 4.5 4.5 7'/%3E%3C/svg%3E") no-repeat right 3px bottom 3px;
+  }
+  ::-webkit-calendar-picker-indicator:hover { opacity: 0.9; }
+  input[type="number"]::-webkit-inner-spin-button { opacity: 0.4; }
 }
-::selection { background: color-mix(in oklab, var(--color-ember) 40%, transparent); }
-:focus-visible { outline: 2px solid var(--color-ember); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

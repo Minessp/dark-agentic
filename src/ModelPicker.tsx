@@ -81,7 +81,7 @@ export function ModelPicker({ provider, model, onChange, disabled, label }: {
       >
         <span className="flex-1 truncate">{m.label}</span>
         {m.efforts.length > 0 && <span className="text-[11px] text-mute">{m.efforts.length} níveis de esforço</span>}
-        {active && <Check size={14} className="text-ember" />}
+        {active && <Check size={14} className="text-chroma" />}
       </button>
     );
   };
@@ -148,7 +148,7 @@ export function ModelPicker({ provider, model, onChange, disabled, label }: {
                   <button
                     key={e || "default"}
                     onClick={() => onChange(provider, joinModel(id, e))}
-                    className={`rounded-md border px-2.5 py-1 text-[12px] ${e === effort ? "border-ember/60 bg-ember/10 text-white" : "border-line text-mute hover:text-white"}`}
+                    className={`rounded-md border px-2.5 py-1 text-[12px] ${e === effort ? "border-chroma/60 bg-chroma/10 text-white" : "border-line text-mute hover:text-white"}`}
                   >
                     {e ? (EFFORT_LABEL[e] ?? e) : "Padrão"}
                   </button>
