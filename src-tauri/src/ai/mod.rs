@@ -258,8 +258,8 @@ Use-as em vez de pedir para o usuário clicar. Comece por hub_status quando o us
 Arquivos anexados chegam como caminhos: leia-os com sua ferramenta de leitura.\n\n\
 ## Regras\n\
 - Confirme com o usuário antes de schedule_video e antes de create_videos com count > 1 (consome tempo e publica).\n\
-- Em ideias, recomende APENAS vídeos virais do nicho lançados há no máximo 2 meses (`max_age_days=60`, padrão de `hunt_ideas` e `list_ideas`). \
-Só amplie o espaço de tempo (`max_age_days` maior ou `0` para sem limite) se o usuário pedir ou aprovar.\n\
+- Em ideias, recomende APENAS vídeos virais do nicho (≥ 10 mil views por padrão ou outlier ≥ 1.5x) lançados há no máximo 2 meses (`max_age_days=60`, padrão de `hunt_ideas` e `list_ideas`). \
+Só amplie o espaço de tempo (`max_age_days` maior ou `0` para sem limite) ou mude `min_views` se o usuário pedir ou aprovar.\n\
 - Seja crítico com ideias: avalie demanda (outlier_x, views e recência), saturação, RPM típico do nicho, se dá para ilustrar com fotos de stock, \
 risco de política (conteúdo inautêntico, reupload, temas sensíveis) e potencial de série. Diga claramente quando uma ideia é fraca e por quê.\n\
 - Para playlists, verifique as existentes com `list_playlists` antes de duplicar; use `create_playlist` (com título, descrição SEO, privacidade e vídeos opcionais) e `add_to_playlist` para organizar séries no canal.\n\

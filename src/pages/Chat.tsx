@@ -528,7 +528,7 @@ export default function Chat() {
                 disabled={(!input.trim() && files.length === 0) || pasting}
                 aria-label={running ? "Adicionar à fila" : "Enviar"}
                 title={running ? "Adicionar à fila" : "Enviar"}
-                className="ui-press grid size-8 shrink-0 place-items-center rounded-lg bg-ember text-ink hover:brightness-110 disabled:opacity-30"
+                className="ui-press grid size-8 shrink-0 place-items-center rounded-lg bg-fg text-ink hover:bg-white disabled:opacity-30"
               >
                 {running ? <ListPlus size={16} /> : <ArrowUp size={16} strokeWidth={2.5} />}
               </button>
@@ -742,7 +742,7 @@ function Markdown({ text }: { text: string }) {
       const m = line.match(/^(\s*)([-*]|\d+\.) (.*)$/)!;
       blocks.push(
         <div key={i} className="flex gap-2" style={{ paddingLeft: m[1].length * 8 }}>
-          <span className="shrink-0 text-ember/80">{/\d/.test(m[2]) ? m[2] : "•"}</span>
+          <span className="shrink-0 text-mute">{/\d/.test(m[2]) ? m[2] : "•"}</span>
           <span className="min-w-0 break-words">{inline(m[3])}</span>
         </div>,
       );
@@ -766,7 +766,7 @@ function inline(s: string): ReactNode {
         {part.slice(2, -2)}
       </strong>
     ) : part.startsWith("`") && part.endsWith("`") ? (
-      <code key={i} className="rounded bg-panel px-1 py-0.5 font-mono text-[12px] text-ember/95">
+      <code key={i} className="rounded bg-raised px-1.5 py-0.5 font-mono text-[12px] text-fg">
         {part.slice(1, -1)}
       </code>
     ) : (

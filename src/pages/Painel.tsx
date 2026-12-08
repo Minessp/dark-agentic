@@ -42,7 +42,7 @@ export default function Painel() {
           {!!sync.data?.length && <ErrorNote error={sync.data.join("\n")} />}
         </div>
         <div className="mb-8 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Tile label="Receita estimada" value={usd(sum("revenue"))} accent />
+          <Tile label="Receita estimada" value={usd(sum("revenue"))} positive />
           <Tile label="Views" value={fmt(sum("views"))} />
           <Tile label="Horas assistidas" value={fmt(Math.round(sum("watch_hours")))} />
           <Tile label="Inscritos ganhos" value={fmt(sum("subs_gained"))} />
@@ -61,11 +61,11 @@ export default function Painel() {
   );
 }
 
-function Tile({ label, value, accent = false }: { label: string; value: string; accent?: boolean }) {
+function Tile({ label, value, positive = false }: { label: string; value: string; positive?: boolean }) {
   return (
     <div className="rounded-lg border border-line bg-panel px-4 py-3.5">
       <div className="text-[12px] text-mute">{label}</div>
-      <div className={`mt-1 truncate text-2xl font-semibold tracking-[-0.02em] tabular-nums ${accent ? "text-ember" : "text-fg"}`}>
+      <div className={`mt-1 truncate text-2xl font-semibold tracking-[-0.02em] tabular-nums ${positive ? "text-success" : "text-fg"}`}>
         {value}
       </div>
     </div>
@@ -117,8 +117,8 @@ function DailyViews({ daily }: { daily: Stats["daily"] }) {
         {daily.map(([day, views], i) => (
           <div key={day} className="flex h-full flex-1 items-end" onMouseEnter={() => setHover(i)} aria-label={`${day}: ${views} views`}>
             <div
-              className={`w-full rounded-t-[3px] transition-[filter] ${hover === i ? "brightness-125" : "opacity-90"}`}
-              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "var(--color-ember)" }}
+              className={`w-full rounded-t-[3px] transition-opacity ${hover === i ? "opacity-100" : "opacity-75"}`}
+              style={{ height: `${Math.max(2, (views / max) * 100)}%`, background: "var(--color-fg)" }}
             />
           </div>
         ))}

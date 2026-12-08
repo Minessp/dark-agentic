@@ -1,4 +1,4 @@
-//! Outlier hunting: recent viral videos that beat their own channel's typical views.
+//! Viral & outlier hunting: recent high-traction videos in a niche.
 use crate::{db::Db, tools};
 use chrono::{Local, NaiveDate};
 use rusqlite::params;
@@ -12,10 +12,10 @@ use tauri::{AppHandle, Manager, State};
 
 /// Default time window for recommended viral videos: 2 months (60 days).
 pub const DEFAULT_MAX_AGE_DAYS: u32 = 60;
-const MIN_VIRAL_OUTLIER_X: f64 = 1.5;
-const MIN_VIRAL_VIEWS: i64 = 1_000;
-const HIGH_VIRAL_VIEWS_NO_MEDIAN: i64 = 25_000;
-const MEGA_VIRAL_VIEWS: i64 = 100_000;
+/// Default absolute view floor for a video to count as viral in the niche.
+pub const DEFAULT_MIN_VIEWS: i64 = 10_000;
+const MIN_OUTLIER_X: f64 = 1.5;
+const MIN_OUTLIER_VIEWS: i64 = 1_000;
 
 // YouTube search `sp` protobuf filters (type=video):
 const SP_WEEK_RELEVANCE: &str = "EgQIAxAB";
@@ -78,6 +78,13 @@ pub fn resolve_max_age_days(max_age_days: Option<u32>) -> Option<u32> {
     }
 }
 
+pub fn resolve_min_views(min_views: Option<i64>) -> i64 {
+    match min_views {
+        Some(v) => v.max(0),
+        None => DEFAULT_MIN_VIEWS,
+    }
+}
+
 pub fn cutoff_date(today: NaiveDate, max_age_days: Option<u32>) -> Option<NaiveDate> {
     resolve_max_age_days(max_age_days).map(|d| today - chrono::Duration::days(i64::from(d)))
 }
@@ -89,12 +96,13 @@ pub fn within_max_age(published: Option<NaiveDate>, cutoff: Option<NaiveDate>) -
     }
 }
 
-/// A video counts as viral when it beats its channel's median (or has very high views when median is unavailable).
-pub fn is_viral(views: i64, outlier_x: Option<f64>) -> bool {
-    match outlier_x {
-        Some(x) => (x >= MIN_VIRAL_OUTLIER_X && views >= MIN_VIRAL_VIEWS) || (x >= 1.0 && views >= MEGA_VIRAL_VIEWS),
-        None => views >= HIGH_VIRAL_VIEWS_NO_MEDIAN,
+/// A video counts as viral when it hits the absolute view threshold (default 10k+) OR beats its
+/// own channel's median by ≥ 1.5x (catching breakout videos on smaller channels too).
+pub fn is_viral(views: i64, outlier_x: Option<f64>, min_views: i64) -> bool {
+    if min_views == 0 {
+        return views > 0;
     }
+    views >= min_views || outlier_x.is_some_and(|x| x >= MIN_OUTLIER_X && views >= MIN_OUTLIER_VIEWS)
 }
 
 pub fn extract_published_date(v: &Value) -> Option<NaiveDate> {
@@ -121,15 +129,15 @@ fn youtube_search_url(niche: &str, sp: &str) -> String {
 
 /// Fetches candidate videos from YouTube tailored to the requested recency window.
 async fn fetch_candidates(niche: &str, count: u32, max_age: Option<u32>) -> Result<Vec<Value>, String> {
-    let per_query = count.clamp(10, 40);
+    let per_query = count.clamp(15, 40);
     let range = format!("1:{per_query}");
 
     let urls: Vec<String> = match max_age {
-        Some(1..=7) => vec![youtube_search_url(niche, SP_WEEK_VIEWS), youtube_search_url(niche, SP_WEEK_RELEVANCE)],
-        Some(8..=31) => vec![youtube_search_url(niche, SP_MONTH_VIEWS), youtube_search_url(niche, SP_MONTH_RELEVANCE)],
+        Some(1..=7) => vec![youtube_search_url(niche, SP_WEEK_RELEVANCE), youtube_search_url(niche, SP_WEEK_VIEWS)],
+        Some(8..=31) => vec![youtube_search_url(niche, SP_MONTH_RELEVANCE), youtube_search_url(niche, SP_MONTH_VIEWS)],
         Some(32..=365) => vec![
-            youtube_search_url(niche, SP_MONTH_VIEWS),
             youtube_search_url(niche, SP_MONTH_RELEVANCE),
+            youtube_search_url(niche, SP_MONTH_VIEWS),
             youtube_search_url(niche, SP_YEAR_RELEVANCE),
         ],
         _ => vec![youtube_search_url(niche, SP_YEAR_VIEWS)],
@@ -156,7 +164,7 @@ async fn fetch_candidates(niche: &str, count: u32, max_age: Option<u32>) -> Resu
 
     // For all-time / >1 year searches, or if filtered URL searches yielded nothing, also query ytsearch.
     if max_age.is_none_or(|d| d > 365) || found.is_empty() {
-        let query = format!("ytsearch{}:{niche}", count.clamp(10, 60));
+        let query = format!("ytsearch{}:{niche}", count.clamp(15, 60));
         for item in ytdlp(&[&query]).await? {
             if let Some(id) = item["id"].as_str() {
                 if seen.insert(id.to_owned()) {
@@ -176,13 +184,20 @@ async fn channel_median(channel_id: &str) -> Option<f64> {
 }
 
 #[tauri::command]
-pub async fn hunt_ideas(app: AppHandle, niche: String, count: Option<u32>, max_age_days: Option<u32>) -> Result<Vec<Idea>, String> {
+pub async fn hunt_ideas(
+    app: AppHandle,
+    niche: String,
+    count: Option<u32>,
+    max_age_days: Option<u32>,
+    min_views: Option<i64>,
+) -> Result<Vec<Idea>, String> {
     let niche = niche.trim().to_owned();
     if niche.is_empty() {
         return Err("Informe um nicho".into());
     }
     let count = count.unwrap_or(30).clamp(5, 60);
     let max_age = resolve_max_age_days(max_age_days);
+    let min_v = resolve_min_views(min_views);
     let today = Local::now().date_naive();
     let cutoff = cutoff_date(today, max_age_days);
 
@@ -192,7 +207,7 @@ pub async fn hunt_ideas(app: AppHandle, niche: String, count: Option<u32>, max_a
     }
 
     // Filter by recency BEFORE computing channel medians to save time and enforce the time window.
-    let recent: Vec<(Value, Option<NaiveDate>)> = found
+    let mut recent: Vec<(Value, Option<NaiveDate>)> = found
         .into_iter()
         .filter_map(|v| {
             let pub_date = extract_published_date(&v);
@@ -202,15 +217,24 @@ pub async fn hunt_ideas(app: AppHandle, niche: String, count: Option<u32>, max_a
 
     if recent.is_empty() {
         let period = max_age.map(|d| format!("nos últimos {d} dias")).unwrap_or_else(|| "no período escolhido".into());
-        return Err(format!("Nenhum vídeo encontrado {period} para \"{niche}\". Tente ampliar o período de busca."));
+        return Err(format!("Nenhum vídeo encontrado {period} para \"{niche}\". Tente ampliar o período ou variar as palavras-chave."));
     }
 
-    let mut channels: Vec<String> = recent
-        .iter()
-        .filter_map(|(v, _)| v["channel_id"].as_str().map(str::to_owned))
-        .collect();
-    channels.sort();
-    channels.dedup();
+    // Prioritize higher-view candidates first and cap channel median lookups so hunting stays snappy.
+    recent.sort_by(|a, b| b.0["view_count"].as_i64().unwrap_or(0).cmp(&a.0["view_count"].as_i64().unwrap_or(0)));
+    recent.truncate((count as usize).max(40));
+
+    let mut channels: Vec<String> = Vec::new();
+    for (v, _) in &recent {
+        if let Some(cid) = v["channel_id"].as_str() {
+            if !channels.iter().any(|c| c == cid) {
+                channels.push(cid.to_owned());
+                if channels.len() >= 24 {
+                    break;
+                }
+            }
+        }
+    }
     let mut medians: HashMap<String, f64> = HashMap::new();
     for batch in channels.chunks(6) {
         let res = futures::future::join_all(batch.iter().map(|c| channel_median(c))).await;
@@ -225,7 +249,7 @@ pub async fn hunt_ideas(app: AppHandle, niche: String, count: Option<u32>, max_a
             let (Some(id), Some(title)) = (v["id"].as_str(), v["title"].as_str()) else { continue };
             let views = v["view_count"].as_i64().unwrap_or(0);
             let outlier = v["channel_id"].as_str().and_then(|cid| medians.get(cid)).map(|m| views as f64 / m);
-            if !is_viral(views, outlier) {
+            if !is_viral(views, outlier, min_v) {
                 continue;
             }
             let published_str = pub_date.map(|d| d.format("%Y-%m-%d").to_string());
@@ -248,30 +272,40 @@ pub async fn hunt_ideas(app: AppHandle, niche: String, count: Option<u32>, max_a
     if saved_viral == 0 {
         let period = max_age.map(|d| format!("nos últimos {d} dias")).unwrap_or_else(|| "no período escolhido".into());
         return Err(format!(
-            "Nenhum vídeo viral (outlier ≥ 1.5x) encontrado {period} para \"{niche}\". Tente ampliar o período de busca."
+            "Nenhum vídeo viral (≥ {min_v} views ou outlier ≥ 1.5x) encontrado {period} para \"{niche}\". Tente ampliar o período ou testar outras palavras-chave."
         ));
     }
 
-    list_ideas(app.state::<Db>(), Some(niche), max_age_days)
+    list_ideas(app.state::<Db>(), Some(niche), max_age_days, min_views)
 }
 
-pub fn query_ideas(c: &rusqlite::Connection, niche: Option<String>, max_age_days: Option<u32>, today: NaiveDate) -> Result<Vec<Idea>, String> {
+pub fn query_ideas(
+    c: &rusqlite::Connection,
+    niche: Option<String>,
+    max_age_days: Option<u32>,
+    min_views: Option<i64>,
+    today: NaiveDate,
+) -> Result<Vec<Idea>, String> {
     let cutoff = cutoff_date(today, max_age_days).map(|d| d.format("%Y-%m-%d").to_string());
+    let min_v = resolve_min_views(min_views);
     let mut st = c
         .prepare(
             "SELECT id, niche, video_id, title, channel_title, views, outlier_x, published_at FROM ideas
              WHERE (?1 IS NULL OR niche = ?1)
                AND (?2 IS NULL OR (published_at IS NOT NULL AND published_at >= ?2))
                AND (
-                    (outlier_x IS NOT NULL AND outlier_x >= 1.5 AND views >= 1000)
-                 OR (outlier_x IS NOT NULL AND outlier_x >= 1.0 AND views >= 100000)
-                 OR (outlier_x IS NULL AND views >= 25000)
+                    (?3 = 0 AND views > 0)
+                 OR views >= ?3
+                 OR (outlier_x IS NOT NULL AND outlier_x >= 1.5 AND views >= 1000)
                )
-             ORDER BY outlier_x IS NULL, outlier_x DESC, views DESC
+             ORDER BY
+               CASE WHEN outlier_x IS NOT NULL AND outlier_x >= 1.5 THEN 0 ELSE 1 END,
+               CASE WHEN outlier_x IS NOT NULL AND outlier_x >= 1.5 THEN outlier_x ELSE 0 END DESC,
+               views DESC
              LIMIT 300",
         )
         .map_err(|e| e.to_string())?;
-    st.query_map(params![niche, cutoff], |r| {
+    st.query_map(params![niche, cutoff, min_v], |r| {
         Ok(Idea {
             id: r.get(0)?,
             niche: r.get(1)?,
@@ -288,9 +322,9 @@ pub fn query_ideas(c: &rusqlite::Connection, niche: Option<String>, max_age_days
 }
 
 #[tauri::command]
-pub fn list_ideas(db: State<Db>, niche: Option<String>, max_age_days: Option<u32>) -> Result<Vec<Idea>, String> {
+pub fn list_ideas(db: State<Db>, niche: Option<String>, max_age_days: Option<u32>, min_views: Option<i64>) -> Result<Vec<Idea>, String> {
     let c = db.0.lock().unwrap();
-    query_ideas(&c, niche, max_age_days, Local::now().date_naive())
+    query_ideas(&c, niche, max_age_days, min_views, Local::now().date_naive())
 }
 
 #[tauri::command]
@@ -321,7 +355,6 @@ mod tests {
         assert!(!within_max_age(NaiveDate::from_ymd_opt(2026, 9, 15), Some(default_cutoff)));
         assert!(!within_max_age(None, Some(default_cutoff)));
 
-        // Expanded window (180 days) accepts older videos; 0 disables the cap.
         let six_months = cutoff_date(today, Some(180)).unwrap();
         assert!(within_max_age(NaiveDate::from_ymd_opt(2026, 9, 15), Some(six_months)));
         assert!(cutoff_date(today, Some(0)).is_none());
@@ -335,12 +368,15 @@ mod tests {
         let d2 = extract_published_date(&json!({ "timestamp": 1795132800 }));
         assert!(d2.is_some());
 
-        assert!(is_viral(5_000, Some(3.2)));
-        assert!(!is_viral(400, Some(3.2)), "tiny view count is not viral");
-        assert!(!is_viral(8_000, Some(0.9)), "below channel median is not viral");
-        assert!(is_viral(150_000, Some(1.1)), "mega views above median is viral");
-        assert!(is_viral(30_000, None));
-        assert!(!is_viral(10_000, None));
+        // >= 10k views qualifies even on big channels with modest outlier_x
+        assert!(is_viral(74_000, Some(0.8), DEFAULT_MIN_VIEWS));
+        assert!(is_viral(12_000, None, DEFAULT_MIN_VIEWS));
+        // Smaller channel breakout (>= 1.5x and >= 1k views) also qualifies
+        assert!(is_viral(3_500, Some(2.4), DEFAULT_MIN_VIEWS));
+        // Low-view non-outliers are filtered out
+        assert!(!is_viral(400, Some(3.2), DEFAULT_MIN_VIEWS));
+        assert!(!is_viral(4_000, Some(0.9), DEFAULT_MIN_VIEWS));
+        assert!(!is_viral(4_000, None, DEFAULT_MIN_VIEWS));
     }
 
     #[test]
@@ -349,20 +385,21 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
         c.execute(
             "INSERT INTO ideas (niche, video_id, title, channel_title, views, outlier_x, published_at) VALUES
-             ('misterios', 'recent_viral', 'Viral recente', 'C1', 50000, 4.2, '2026-11-20'),
+             ('misterios', 'recent_outlier', 'Outlier recente', 'C1', 50000, 4.2, '2026-11-20'),
+             ('misterios', 'recent_big', 'Grande recente', 'C4', 80000, 0.9, '2026-12-02'),
              ('misterios', 'old_viral', 'Viral antigo', 'C2', 90000, 5.1, '2026-07-01'),
              ('misterios', 'recent_flop', 'Recente fraco', 'C3', 2000, 0.4, '2026-12-01')",
             [],
         )
         .unwrap();
 
-        let default_list = query_ideas(&c, Some("misterios".into()), None, today).unwrap();
-        assert_eq!(default_list.len(), 1);
-        assert_eq!(default_list[0].video_id, "recent_viral");
+        let default_list = query_ideas(&c, Some("misterios".into()), None, None, today).unwrap();
+        assert_eq!(default_list.len(), 2);
+        assert_eq!(default_list[0].video_id, "recent_outlier");
+        assert_eq!(default_list[1].video_id, "recent_big");
 
-        let expanded = query_ideas(&c, Some("misterios".into()), Some(180), today).unwrap();
-        assert_eq!(expanded.len(), 2);
+        let expanded = query_ideas(&c, Some("misterios".into()), Some(180), None, today).unwrap();
+        assert_eq!(expanded.len(), 3);
         assert_eq!(expanded[0].video_id, "old_viral");
-        assert_eq!(expanded[1].video_id, "recent_viral");
     }
 }

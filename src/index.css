@@ -3,21 +3,21 @@
 @import "@fontsource-variable/dm-sans";
 @import "@fontsource-variable/jetbrains-mono";
 
-/* Studio darkroom palette in OKLCH: low-chroma copper-tinted obsidian surfaces with a single
-   burnished ember accent for primary action and focus; emerald for success, crimson for errors. */
+/* Deep pure near-black studio palette: zero muddy/pastel tint, crisp monochrome hierarchy,
+   and a restrained broadcast crimson accent for active indicators & viral highlights. */
 @theme {
   --font-display: "Bricolage Grotesque Variable", "DM Sans Variable", "Segoe UI", system-ui, sans-serif;
   --font-sans: "DM Sans Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Consolas", ui-monospace, monospace;
-  --color-ink: oklch(0.145 0.006 58);
-  --color-panel: oklch(0.185 0.008 58);
-  --color-raised: oklch(0.235 0.01 58);
-  --color-line: oklch(0.295 0.011 58);
-  --color-mute: oklch(0.71 0.012 58);
-  --color-fg: oklch(0.955 0.007 65);
-  --color-ember: oklch(0.74 0.155 58);
-  --color-success: oklch(0.76 0.15 158);
-  --color-danger: oklch(0.69 0.18 18);
+  --color-ink: #09090b;
+  --color-panel: #111114;
+  --color-raised: #1a1a1f;
+  --color-line: #27272e;
+  --color-mute: #9ca0ab;
+  --color-fg: #f4f4f6;
+  --color-ember: #ef4444;
+  --color-success: #34d399;
+  --color-danger: #f87171;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
@@ -47,7 +47,7 @@
 
   /* Scrollbars: thin, rounded, visible only as much as needed. */
   * { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
-  *:hover { scrollbar-color: oklch(0.38 0.012 58) transparent; }
+  *:hover { scrollbar-color: #3a3a44 transparent; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb {
@@ -56,7 +56,7 @@
     background-clip: padding-box;
     border-radius: 999px;
   }
-  ::-webkit-scrollbar-thumb:hover { background-color: oklch(0.38 0.012 58); }
+  ::-webkit-scrollbar-thumb:hover { background-color: #3a3a44; }
   ::-webkit-scrollbar-corner { background: transparent; }
 
   /* Native controls in the app's own style. */

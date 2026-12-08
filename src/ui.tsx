@@ -56,7 +56,7 @@ type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" 
 
 export function Button({ variant = "outline", busy, children, className = "", disabled, ...rest }: BtnProps) {
   const look = {
-    primary: "bg-ember text-ink font-semibold hover:brightness-110",
+    primary: "bg-fg text-ink font-semibold hover:bg-white",
     outline: "border border-line bg-panel text-fg/90 hover:border-mute/45 hover:bg-raised hover:text-fg",
     ghost: "text-mute hover:bg-raised/70 hover:text-fg",
   }[variant];

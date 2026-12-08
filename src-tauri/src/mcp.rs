@@ -134,20 +134,22 @@ fn tool_list() -> Vec<Value> {
         ),
         tool(
             "hunt_ideas",
-            "Busca vídeos virais (outliers) do nicho no YouTube e calcula outlier_x = views / mediana do canal. Por padrão limita a vídeos lançados há no máximo 60 dias (2 meses); aumente max_age_days (ou use 0 para sem limite) apenas se o usuário pedir para ampliar o período. Demora ~30 s.",
+            "Busca vídeos virais do nicho no YouTube (≥ 10 mil views por padrão OU outlier ≥ 1.5x da mediana do canal). Por padrão limita a vídeos lançados há no máximo 60 dias (2 meses); aumente max_age_days (ou use 0 para sem limite) apenas se o usuário pedir para ampliar o período. Demora ~20 s.",
             json!({
                 "niche": {"type":"string"},
                 "count": {"type":"integer","minimum":5,"maximum":60},
-                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."}
+                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."},
+                "min_views": {"type":"integer","minimum":0,"description":"Mínimo de views para considerar viral (padrão 10000; 0 = qualquer contagem)."}
             }),
             &["niche"],
         ),
         tool(
             "list_ideas",
-            "Lista ideias virais já caçadas, das mais outlier para as menos. Por padrão retorna apenas vídeos lançados há no máximo 60 dias (2 meses); passe max_age_days maior (ou 0 para sem limite) se o usuário quiser ampliar o período.",
+            "Lista ideias virais já caçadas (≥ 10 mil views ou outlier ≥ 1.5x). Por padrão retorna apenas vídeos lançados há no máximo 60 dias (2 meses); passe max_age_days maior (ou 0 para sem limite) se o usuário quiser ampliar o período.",
             json!({
                 "niche": {"type":"string"},
-                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."}
+                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."},
+                "min_views": {"type":"integer","minimum":0,"description":"Mínimo de views (padrão 10000)."}
             }),
             &[],
         ),
@@ -238,12 +240,14 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
         }
         "hunt_ideas" => {
             let max_age = a["max_age_days"].as_u64().map(|d| d as u32);
-            let list = block(ideas::hunt_ideas(app.clone(), text("niche").unwrap_or_default(), a["count"].as_u64().map(|c| c as u32), max_age))?;
+            let min_views = a["min_views"].as_i64();
+            let list = block(ideas::hunt_ideas(app.clone(), text("niche").unwrap_or_default(), a["count"].as_u64().map(|c| c as u32), max_age, min_views))?;
             Ok(json!(list.into_iter().take(20).collect::<Vec<_>>()))
         }
         "list_ideas" => {
             let max_age = a["max_age_days"].as_u64().map(|d| d as u32);
-            Ok(json!(ideas::list_ideas(app.state(), text("niche"), max_age)?.into_iter().take(40).collect::<Vec<_>>()))
+            let min_views = a["min_views"].as_i64();
+            Ok(json!(ideas::list_ideas(app.state(), text("niche"), max_age, min_views)?.into_iter().take(40).collect::<Vec<_>>()))
         }
         "list_videos" => {
             let status = text("status");

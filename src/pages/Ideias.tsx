@@ -29,6 +29,14 @@ const WINDOW_OPTIONS: { value: WindowPreset; label: string }[] = [
   { value: "custom", label: "Personalizado…" },
 ];
 
+const MIN_VIEWS_OPTIONS = [
+  { value: 0, label: "Qualquer view" },
+  { value: 5000, label: "5k+ views" },
+  { value: 10000, label: "10k+ views (padrão)" },
+  { value: 50000, label: "50k+ views" },
+  { value: 100000, label: "100k+ views" },
+];
+
 function formatPublishedAt(iso: string | null): string | null {
   if (!iso) return null;
   const parsed = new Date(`${iso}T12:00:00`);
@@ -58,18 +66,19 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
   const [filter, setFilter] = useState<string | null>(null);
   const [preset, setPreset] = useState<WindowPreset>("60");
   const [customMonths, setCustomMonths] = useState(4);
+  const [minViews, setMinViews] = useState(10000);
 
   const maxAgeDays = preset === "custom" ? Math.max(1, Math.min(120, customMonths)) * 30 : Number(preset);
 
   const niches = useQuery({ queryKey: ["niches"], queryFn: () => invoke<string[]>("list_niches") });
   const ideas = useQuery({
-    queryKey: ["ideas", filter, maxAgeDays],
-    queryFn: () => invoke<Idea[]>("list_ideas", { niche: filter, maxAgeDays }),
+    queryKey: ["ideas", filter, maxAgeDays, minViews],
+    queryFn: () => invoke<Idea[]>("list_ideas", { niche: filter, maxAgeDays, minViews }),
   });
   const molds = useQuery({ queryKey: ["molds"], queryFn: () => invoke<Mold[]>("list_molds") });
 
   const hunt = useMutation({
-    mutationFn: (n: string) => invoke<Idea[]>("hunt_ideas", { niche: n, count: 30, maxAgeDays }),
+    mutationFn: (n: string) => invoke<Idea[]>("hunt_ideas", { niche: n, count: 30, maxAgeDays, minViews }),
     onSuccess: (_, n) => {
       setFilter(n);
       qc.invalidateQueries({ queryKey: ["ideas"] });
@@ -77,9 +86,11 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
     },
   });
 
+  const minViewsLabel = minViews > 0 ? `+${fmt(minViews)} views ou outlier ≥ 1.5x` : "qualquer contagem de views";
+
   return (
     <div className="flex h-full flex-col">
-      <Header title="Caça de ideias" sub={`Vídeos virais (outliers) do nicho lançados nos ${periodSummary(maxAgeDays)}.`}>
+      <Header title="Caça de ideias" sub={`Vídeos com ${minViewsLabel}, lançados nos ${periodSummary(maxAgeDays)}.`}>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -88,7 +99,7 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
           className="flex w-full flex-wrap items-center gap-2 sm:w-auto"
         >
           <input
-            className={`${input} flex-1 sm:w-56 sm:flex-none lg:w-64`}
+            className={`${input} flex-1 sm:w-52 sm:flex-none lg:w-60`}
             value={niche}
             onChange={(e) => setNiche(e.target.value)}
             placeholder="Nicho, em qualquer idioma"
@@ -121,6 +132,18 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
               </label>
             )}
           </div>
+          <select
+            aria-label="Mínimo de visualizações"
+            className={`${input} w-full sm:w-40`}
+            value={minViews}
+            onChange={(e) => setMinViews(Number(e.target.value))}
+          >
+            {MIN_VIEWS_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
           <Button variant="primary" busy={hunt.isPending} disabled={!niche.trim()}>
             <Radar size={14} /> Caçar
           </Button>
@@ -143,12 +166,12 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
             ))}
         </div>
         <div className="flex items-center gap-1.5 text-[12px] text-mute">
-          <Calendar size={12} className="text-ember" />
+          <Calendar size={12} className="text-fg/80" />
           <span>Janela: {periodSummary(maxAgeDays)}</span>
           {maxAgeDays === 60 && (
             <button
               onClick={() => setPreset("180")}
-              className="ml-1 text-ember underline-offset-2 hover:underline"
+              className="ml-1 text-fg underline decoration-mute underline-offset-2 hover:decoration-fg"
             >
               Ampliar período
             </button>
@@ -215,7 +238,7 @@ function Card({ idea, molds, onProduced }: { idea: Idea; molds: Mold[]; onProduc
         {x != null && (
           <span
             className={`absolute top-2 left-2 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-              hot ? "bg-ember text-ink" : "bg-black/75 text-fg"
+              hot ? "bg-ember text-white" : "bg-black/80 text-fg"
             }`}
           >
             {x.toFixed(1)}x
