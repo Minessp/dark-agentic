@@ -21,6 +21,7 @@ type Settings = {
   google_client_id: string;
   default_llm: Provider;
   default_model: string;
+  chat_auto_approve: boolean;
   has_google_client_secret: boolean;
   has_pexels_key: boolean;
   has_pixabay_key: boolean;
@@ -67,6 +68,11 @@ function AiDefault() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
   });
 
+  const toggleAutoApprove = useMutation({
+    mutationFn: (enabled: boolean) => invoke("save_setting", { key: "chat_auto_approve", value: String(enabled) }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
+  });
+
   return (
     <section className="mb-8">
       <SectionHeading className="mb-2.5">Modelos de IA</SectionHeading>
@@ -90,6 +96,20 @@ function AiDefault() {
           <span className="leading-relaxed text-mute">
             Conversa com você, avalia ideias virais recentes e opera o Hub (cria moldes, playlists, manda produzir, agenda). Cada conversa escolhe o próprio modelo no topo do Chat.
           </span>
+          <label className="mt-1 flex items-start gap-2 text-[12px] text-fg/90">
+            <input
+              type="checkbox"
+              className="mt-0.5 shrink-0"
+              checked={settings.data?.chat_auto_approve ?? true}
+              onChange={(e) => toggleAutoApprove.mutate(e.target.checked)}
+            />
+            <span>
+              Auto-aprovar ferramentas no Chat (modo headless)
+              <span className="block text-[11px] text-mute">
+                Evita que o Antigravity/Claude cancele a resposta ao usar servidores MCP ou ferramentas sem prompt interativo.
+              </span>
+            </span>
+          </label>
         </div>
       </div>
     </section>

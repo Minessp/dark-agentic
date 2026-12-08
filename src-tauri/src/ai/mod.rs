@@ -15,15 +15,21 @@ mod tests {
 
     #[test]
     fn codex_resume_puts_session_before_stdin_marker() {
-        let a = Provider::Codex.args(Some("t1"), None, &[], false);
+        let a = Provider::Codex.args(Some("t1"), None, &[], false, false);
         assert_eq!(a, ["exec", "resume", "t1", "--json", "--skip-git-repo-check", "-"]);
-        assert_eq!(Provider::Codex.args(None, Some("gpt"), &["C:/x".into()], false).last().unwrap(), "-");
-        let c = Provider::Claude.args(None, Some("opus@max"), &[], false);
+        assert_eq!(Provider::Codex.args(None, Some("gpt"), &["C:/x".into()], false, false).last().unwrap(), "-");
+        let c = Provider::Claude.args(None, Some("opus@max"), &[], false, false);
         assert!(c.windows(2).any(|w| w == ["--model", "opus"]) && c.windows(2).any(|w| w == ["--effort", "max"]));
-        let c = Provider::Claude.args(None, Some("@low"), &[], false);
+        let c = Provider::Claude.args(None, Some("@low"), &[], false, false);
         assert!(!c.contains(&"--model".to_string()) && c.windows(2).any(|w| w == ["--effort", "low"]));
-        let g = Provider::Antigravity.args(Some("c1"), Some("m1"), &[], false);
+        let g = Provider::Antigravity.args(Some("c1"), Some("m1"), &[], false, false);
         assert_eq!(&g[5..], ["--conversation", "c1", "--model", "m1"]);
+        let ga = Provider::Antigravity.args(None, None, &[], true, true);
+        assert!(ga.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(ga.iter().any(|x| x.contains("mcp(*)")));
+        let gs = Provider::Antigravity.args(None, None, &[], true, false);
+        assert!(!gs.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(gs.iter().any(|x| x.contains("mcp(*)")));
     }
 
     #[test]
@@ -56,9 +62,10 @@ impl Provider {
     }
 
     /// Arguments for a headless streaming run reading the prompt from stdin.
-    /// `agent` exposes the Hub's MCP tools and file reading; `dirs` are extra readable folders.
+    /// `agent` exposes the Hub's MCP tools and file reading; `auto_approve` skips headless
+    /// permission denials for tools that cannot prompt interactively; `dirs` are extra readable folders.
     /// `model` is `id`, `id@effort` or `@effort` (effort with the CLI's default model).
-    pub fn args(self, resume: Option<&str>, model: Option<&str>, dirs: &[String], agent: bool) -> Vec<String> {
+    pub fn args(self, resume: Option<&str>, model: Option<&str>, dirs: &[String], agent: bool, auto_approve: bool) -> Vec<String> {
         let mcp = crate::mcp::URL.get().filter(|_| agent);
         let (model, effort) = split_model(model);
         let mut a: Vec<String> = match self {
@@ -99,15 +106,23 @@ impl Provider {
         for d in dirs {
             a.extend(["--add-dir".into(), d.clone()]);
         }
-        // Antigravity gets the server through its global MCP config (see mcp::start);
-        // headless mode denies MCP calls unless this session allows them.
-        if self == Provider::Antigravity && mcp.is_some() {
-            a.extend(["--settings".into(), r#"{"permissions":{"allow":["mcp(darkhub/*)"]}}"#.into()]);
+        // Antigravity gets MCP servers from its global config (darkhub, claude-mem, etc.).
+        // Headless mode cannot show interactive permission prompts and auto-denies unlisted tools,
+        // so always allow mcp(*) in agent mode and optionally skip headless prompts when enabled.
+        if self == Provider::Antigravity && agent {
+            a.extend(["--settings".into(), r#"{"permissions":{"allow":["mcp(*)"]}}"#.into()]);
+            if auto_approve {
+                a.push("--dangerously-skip-permissions".into());
+            }
         }
         if let (Provider::Claude, Some(url)) = (self, mcp) {
             let cfg = serde_json::json!({ "mcpServers": { "darkhub": { "type": "http", "url": url } } }).to_string();
             a.extend(["--mcp-config".into(), cfg]);
-            a.extend(["--allowedTools", "mcp__darkhub", "Read", "Glob", "Grep", "WebSearch", "WebFetch"].map(String::from));
+            if auto_approve {
+                a.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+            } else {
+                a.extend(["--allowedTools", "mcp__darkhub", "Read", "Glob", "Grep", "WebSearch", "WebFetch"].map(String::from));
+            }
         }
         a
     }
@@ -159,12 +174,13 @@ pub async fn run(
     resume: Option<&str>,
     dirs: &[String],
     agent: bool,
+    auto_approve: bool,
     timeout: Duration,
     mut on_event: impl FnMut(&Event),
 ) -> Result<(String, Option<String>), String> {
     let bin = tools::resolve(p.tool_id()).ok_or_else(|| format!("{} não encontrado. Veja Config.", p.tool_id()))?;
     let mut child = tools::command(&bin)
-        .args(p.args(resume, model, dirs, agent))
+        .args(p.args(resume, model, dirs, agent, auto_approve))
         .current_dir(workdir())
         .stdin(Stdio::piped())
         .spawn()
@@ -209,7 +225,7 @@ pub async fn run(
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            last_stderr = trimmed.chars().take(220).collect();
+                            last_stderr = trimmed.chars().take(400).collect();
                             on_event(&Event::CliLog(last_stderr.clone()));
                         }
                     }
@@ -235,12 +251,12 @@ pub async fn run(
 /// Asks for JSON matching `T`. One corrective retry when parsing fails.
 pub async fn run_json<T: DeserializeOwned>(p: Provider, model: Option<&str>, prompt: &str, timeout: Duration) -> Result<T, String> {
     let ask = format!("{prompt}\n\nResponda APENAS com JSON válido, sem texto antes ou depois, sem cercas de código.");
-    let (text, session) = run(p, model, &ask, None, &[], false, timeout, |_| {}).await?;
+    let (text, session) = run(p, model, &ask, None, &[], false, false, timeout, |_| {}).await?;
     match parse::extract_json(&text) {
         Ok(v) => Ok(v),
         Err(e) => {
             let fix = format!("Seu JSON é inválido ({e}). Reenvie só o JSON corrigido.");
-            let (text, _) = run(p, model, &fix, session.as_deref(), &[], false, timeout, |_| {}).await?;
+            let (text, _) = run(p, model, &fix, session.as_deref(), &[], false, false, timeout, |_| {}).await?;
             parse::extract_json(&text).map_err(|e| format!("JSON inválido após retry: {e}"))
         }
     }

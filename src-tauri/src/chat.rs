@@ -761,7 +761,12 @@ async fn run_turn(app: &AppHandle, id: i64, t: Turn) {
             let _ = app.emit("chat", json!({ "chat_id": id, "ai_id": t.ai_id, "event": ev }));
         }
     };
-    let res = ai::run(t.provider, t.model.as_deref(), &t.prompt, t.session.as_deref(), &t.dirs, true, Duration::from_secs(1800), push).await;
+    let auto_approve = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        crate::secrets::setting(&c, "chat_auto_approve").map(|v| v != "false").unwrap_or(true)
+    };
+    let res = ai::run(t.provider, t.model.as_deref(), &t.prompt, t.session.as_deref(), &t.dirs, true, auto_approve, Duration::from_secs(1800), push).await;
     let (text, mut steps) = LIVE.lock().unwrap().get(&id).map(|l| (l.text.clone(), l.steps.clone())).unwrap_or_default();
     let final_step_state = if res.is_ok() { "done" } else { "error" };
     for st in &mut steps {

@@ -68,13 +68,14 @@ pub fn setting(c: &Connection, key: &str) -> Option<String> {
 
 /// Secret-backed settings the UI may write but never read back.
 const SECRET_SETTINGS: &[&str] = &["google_client_secret", "pexels_key", "pixabay_key"];
-const PLAIN_SETTINGS: &[&str] = &["google_client_id", "default_llm", "default_model"];
+const PLAIN_SETTINGS: &[&str] = &["google_client_id", "default_llm", "default_model", "chat_auto_approve"];
 
 #[derive(serde::Serialize)]
 pub struct Settings {
     google_client_id: String,
     default_llm: String,
     default_model: String,
+    chat_auto_approve: bool,
     has_google_client_secret: bool,
     has_pexels_key: bool,
     has_pixabay_key: bool,
@@ -87,6 +88,7 @@ pub fn get_settings(db: State<Db>) -> Settings {
         google_client_id: setting(&c, "google_client_id").unwrap_or_default(),
         default_llm: setting(&c, "default_llm").unwrap_or_else(|| "antigravity".into()),
         default_model: setting(&c, "default_model").unwrap_or_default(),
+        chat_auto_approve: setting(&c, "chat_auto_approve").map(|v| v != "false").unwrap_or(true),
         has_google_client_secret: has(&c, "google_client_secret"),
         has_pexels_key: has(&c, "pexels_key"),
         has_pixabay_key: has(&c, "pixabay_key"),
