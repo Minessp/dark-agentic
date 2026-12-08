@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button, input } from "../ui";
+import { ModelPicker, type Provider } from "../ModelPicker";
 
 export type ToolStatus = {
   id: string;
@@ -26,9 +27,6 @@ type Settings = {
 };
 
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: () => invoke<Settings>("get_settings") });
-export const useModels = (provider: string) =>
-  useQuery({ queryKey: ["models", provider], queryFn: () => invoke<[string, string][]>("list_models", { provider }), staleTime: Infinity });
-
 export default function Config() {
   const tools = useQuery({ queryKey: ["tools"], queryFn: () => invoke<ToolStatus[]>("detect_tools") });
 
@@ -49,50 +47,6 @@ export default function Config() {
       <Keys />
       <GoogleGuide />
     </div>
-  );
-}
-
-export type Provider = "antigravity" | "claude" | "codex";
-export const PROVIDER_LABEL: Record<Provider, string> = { antigravity: "Antigravity", claude: "Claude Code", codex: "ChatGPT (Codex)" };
-const CLAUDE_MODELS: [string, string][] = [["opus", "Claude Opus"], ["sonnet", "Claude Sonnet"], ["haiku", "Claude Haiku"]];
-
-/** Every model of every logged-in plan in one list, grouped by service. */
-export function ModelPicker({ provider, model, onChange, disabled, label }: {
-  provider: Provider;
-  model: string;
-  onChange: (provider: Provider, model: string) => void;
-  disabled?: boolean;
-  label: string;
-}) {
-  const tools = useQuery({ queryKey: ["tools"], queryFn: () => invoke<ToolStatus[]>("detect_tools") });
-  const ready = (tools.data ?? []).filter((t) => t.kind === "ai" && t.path && t.logged_in).map((t) => t.id);
-  const agy = useModels("antigravity");
-  const groups: [Provider, [string, string][]][] = [
-    ["antigravity", agy.data ?? []],
-    ["claude", CLAUDE_MODELS],
-    ["codex", []],
-  ];
-  return (
-    <select
-      aria-label={label}
-      disabled={disabled}
-      value={`${provider}|${model}`}
-      onChange={(e) => {
-        const [p, m] = e.target.value.split("|");
-        onChange(p as Provider, m);
-      }}
-      className="max-w-72 rounded-md border border-line bg-ink px-2 py-1 text-[12px] text-white/90 outline-none disabled:opacity-50"
-    >
-      {groups.map(([p, list]) => {
-        const off = !ready.includes(p);
-        return (
-          <optgroup key={p} label={`${PROVIDER_LABEL[p]}${off ? " (sem login)" : ""}`}>
-            <option value={`${p}|`} disabled={off}>{PROVIDER_LABEL[p]}: modelo padrão</option>
-            {list.map(([id, l]) => <option key={id} value={`${p}|${id}`} disabled={off}>{l}</option>)}
-          </optgroup>
-        );
-      })}
-    </select>
   );
 }
 

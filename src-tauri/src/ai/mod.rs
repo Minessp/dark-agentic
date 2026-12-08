@@ -11,15 +11,29 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[cfg(test)]
 mod tests {
-    use super::Provider;
+    use super::{group_agy, Provider};
 
     #[test]
     fn codex_resume_puts_session_before_stdin_marker() {
         let a = Provider::Codex.args(Some("t1"), None, &[], false);
         assert_eq!(a, ["exec", "resume", "t1", "--json", "--skip-git-repo-check", "-"]);
         assert_eq!(Provider::Codex.args(None, Some("gpt"), &["C:/x".into()], false).last().unwrap(), "-");
+        let c = Provider::Claude.args(None, Some("opus@max"), &[], false);
+        assert!(c.windows(2).any(|w| w == ["--model", "opus"]) && c.windows(2).any(|w| w == ["--effort", "max"]));
+        let c = Provider::Claude.args(None, Some("@low"), &[], false);
+        assert!(!c.contains(&"--model".to_string()) && c.windows(2).any(|w| w == ["--effort", "low"]));
         let g = Provider::Antigravity.args(Some("c1"), Some("m1"), &[], false);
         assert_eq!(&g[4..], ["--conversation", "c1", "--model", "m1"]);
+    }
+
+    #[test]
+    fn agy_models_group_by_effort() {
+        let out = "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\nclaude-opus-5-5-xhigh\tClaude Opus 5.5 (XHigh)\n";
+        let g = group_agy(out);
+        assert_eq!(g.len(), 3);
+        assert_eq!((g[0].id.as_str(), g[0].label.as_str(), g[0].efforts.clone()), ("gemini-4-neon", "Gemini 4 Neon", vec!["low".to_string(), "high".into()]));
+        assert!(g[1].orchestrator && g[1].efforts.is_empty() && g[1].id == "gemini-pro-orchestrator-neon");
+        assert_eq!(g[2].id, "claude-opus-5-5");
     }
 }
 
@@ -43,8 +57,10 @@ impl Provider {
 
     /// Arguments for a headless streaming run reading the prompt from stdin.
     /// `agent` exposes the Hub's MCP tools and file reading; `dirs` are extra readable folders.
+    /// `model` is `id`, `id@effort` or `@effort` (effort with the CLI's default model).
     pub fn args(self, resume: Option<&str>, model: Option<&str>, dirs: &[String], agent: bool) -> Vec<String> {
         let mcp = crate::mcp::URL.get().filter(|_| agent);
+        let (model, effort) = split_model(model);
         let mut a: Vec<String> = match self {
             Provider::Antigravity => ["--output-format", "stream-json", "--input-format", "stream-json"].map(String::from).to_vec(),
             Provider::Claude => ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"].map(String::from).to_vec(),
@@ -57,6 +73,9 @@ impl Provider {
                 a.extend(["--json".into(), "--skip-git-repo-check".into()]);
                 if let Some(m) = model {
                     a.extend(["-m".into(), m.into()]);
+                }
+                if let Some(e) = effort {
+                    a.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
                 }
                 if let Some(url) = mcp {
                     a.extend(["-c".into(), format!("mcp_servers.darkhub.url=\"{url}\"")]);
@@ -73,6 +92,9 @@ impl Provider {
         }
         if let Some(m) = model {
             a.extend(["--model".into(), m.into()]);
+        }
+        if let Some(e) = effort {
+            a.extend(["--effort".into(), e.into()]);
         }
         for d in dirs {
             a.extend(["--add-dir".into(), d.clone()]);
@@ -221,15 +243,77 @@ pub fn init_workdir() {
     }
 }
 
-/// Models the Antigravity plan offers, as (id, label). Empty for other providers.
-#[tauri::command]
-pub async fn list_models(provider: Provider) -> Vec<(String, String)> {
-    if provider != Provider::Antigravity {
-        return vec![];
+fn split_model(model: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(m) = model.filter(|m| !m.is_empty()) else { return (None, None) };
+    let (id, effort) = m.split_once('@').unwrap_or((m, ""));
+    (Some(id).filter(|x| !x.is_empty()), Some(effort).filter(|x| !x.is_empty()))
+}
+
+/// One entry of a CLI's model picker. `efforts` empty = the model takes no effort level.
+#[derive(serde::Serialize, Debug, PartialEq, Clone)]
+pub struct ModelOption {
+    id: String,
+    label: String,
+    efforts: Vec<String>,
+    orchestrator: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct Models {
+    models: Vec<ModelOption>,
+    /// Effort levels accepted together with the CLI's default model.
+    default_efforts: Vec<String>,
+}
+
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Groups `agy models` lines (`gemini-4-neon-high\tGemini 4 Neon (High)`) into base models with
+/// their effort levels, the way the Antigravity picker shows them.
+fn group_agy(out: &str) -> Vec<ModelOption> {
+    let mut list: Vec<ModelOption> = vec![];
+    for (id, label) in out.lines().filter_map(|l| l.split_once('\t')).map(|(i, l)| (i.trim(), l.trim())) {
+        let effort = label.rsplit_once(" (").and_then(|(base, e)| {
+            let e = e.trim_end_matches(')').to_lowercase();
+            (EFFORTS.contains(&e.as_str()) && id.ends_with(&format!("-{e}"))).then(|| (base.to_owned(), e))
+        });
+        match effort {
+            Some((base, e)) => {
+                let base_id = id[..id.len() - e.len() - 1].to_owned();
+                match list.iter_mut().find(|m| m.id == base_id) {
+                    Some(m) => m.efforts.push(e),
+                    None => list.push(ModelOption { id: base_id, label: base, efforts: vec![e], orchestrator: false }),
+                }
+            }
+            None => list.push(ModelOption { id: id.into(), label: label.into(), efforts: vec![], orchestrator: id.contains("orchestrator") }),
+        }
     }
-    let Some(bin) = tools::resolve("antigravity") else { return vec![] };
-    let Some((_, out)) = tools::run(&bin, &["models"], Duration::from_secs(30)).await else { return vec![] };
-    out.lines().filter_map(|l| l.split_once('\t')).map(|(id, label)| (id.trim().to_owned(), label.trim().to_owned())).collect()
+    for m in &mut list {
+        m.efforts.sort_by_key(|e| EFFORTS.iter().position(|x| x == e));
+    }
+    list
+}
+
+/// What each CLI offers right now. Antigravity is read live from `agy models`, so new models show
+/// up as soon as Google ships them; Claude's aliases always point to the newest model of each tier.
+#[tauri::command]
+pub async fn list_models(provider: Provider) -> Models {
+    let all = || EFFORTS.map(String::from).to_vec();
+    match provider {
+        Provider::Antigravity => {
+            let out = match tools::resolve("antigravity") {
+                Some(bin) => tools::run(&bin, &["models"], Duration::from_secs(30)).await.map(|(_, o)| o).unwrap_or_default(),
+                None => String::new(),
+            };
+            Models { models: group_agy(&out), default_efforts: vec![] }
+        }
+        Provider::Claude => Models {
+            models: [("opus", "Opus (mais recente)"), ("sonnet", "Sonnet (mais recente)"), ("haiku", "Haiku (mais recente)")]
+                .map(|(id, label)| ModelOption { id: id.into(), label: label.into(), efforts: all(), orchestrator: false })
+                .to_vec(),
+            default_efforts: all(),
+        },
+        Provider::Codex => Models { models: vec![], default_efforts: ["low", "medium", "high"].map(String::from).to_vec() },
+    }
 }
 
 /// Provider and model picked in Config, used by background jobs.

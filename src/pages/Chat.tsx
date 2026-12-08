@@ -5,7 +5,7 @@ import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, FileText, ListPlus, Loader2, MessageSquare, Paperclip, Plus, Square, Trash2, Wrench, X } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { ModelPicker, PROVIDER_LABEL, type Provider } from "./Config";
+import { ModelPicker, PROVIDER_LABEL, type Provider } from "../ModelPicker";
 
 type ChatRow = { id: number; title: string; provider: Provider; model: string | null; updated_at: string; running: boolean };
 type Msg = { id: number; role: "user" | "ai"; text: string; tools: string[]; files: string[]; error: string | null; queued: boolean };
