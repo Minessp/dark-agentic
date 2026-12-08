@@ -22,6 +22,7 @@ type Settings = {
   default_model: string;
   has_google_client_secret: boolean;
   has_pexels_key: boolean;
+  has_pixabay_key: boolean;
 };
 
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: () => invoke<Settings>("get_settings") });
@@ -101,18 +102,18 @@ function Keys() {
   const settings = useSettings();
   const [clientId, setClientId] = useState("");
   const [secret, setSecret] = useState("");
-  const [pexels, setPexels] = useState("");
+  const [pixabay, setPixabay] = useState("");
   useEffect(() => setClientId(settings.data?.google_client_id ?? ""), [settings.data?.google_client_id]);
 
   const save = useMutation({
     mutationFn: async () => {
       await invoke("save_setting", { key: "google_client_id", value: clientId });
       if (secret) await invoke("save_setting", { key: "google_client_secret", value: secret });
-      if (pexels) await invoke("save_setting", { key: "pexels_key", value: pexels });
+      if (pixabay) await invoke("save_setting", { key: "pixabay_key", value: pixabay });
     },
     onSuccess: () => {
       setSecret("");
-      setPexels("");
+      setPixabay("");
       qc.invalidateQueries({ queryKey: ["settings"] });
     },
   });
@@ -131,12 +132,12 @@ function Keys() {
           <input className={input} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={s?.has_google_client_secret ? "•••••• (deixe vazio para manter)" : "GOCSPX-…"} />
         </label>
         <label className="flex flex-col gap-1.5 text-[12px] text-mute">
-          <span>Pexels API key (grátis) {s?.has_pexels_key && <Saved />}</span>
-          <input className={input} type="password" value={pexels} onChange={(e) => setPexels(e.target.value)} placeholder={s?.has_pexels_key ? "•••••• (deixe vazio para manter)" : "pexels.com/api"} />
+          <span>Pixabay API key (grátis, opcional) {s?.has_pixabay_key && <Saved />}</span>
+          <input className={input} type="password" value={pixabay} onChange={(e) => setPixabay(e.target.value)} placeholder={s?.has_pixabay_key ? "•••••• (deixe vazio para manter)" : "Sem chave: usa Wikimedia Commons"} />
         </label>
         <div className="col-span-2 flex items-center justify-between">
-          <button type="button" onClick={() => openUrl("https://www.pexels.com/api/")} className="flex items-center gap-1 text-[12px] text-mute hover:text-white">
-            Pegar chave do Pexels <ExternalLink size={11} />
+          <button type="button" onClick={() => openUrl("https://pixabay.com/api/docs/")} className="flex items-center gap-1 text-[12px] text-mute hover:text-white">
+            Pegar chave do Pixabay (crie conta, a chave aparece na página) <ExternalLink size={11} />
           </button>
           <Button variant="primary" busy={save.isPending}>Salvar chaves</Button>
         </div>

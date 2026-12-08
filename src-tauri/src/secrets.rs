@@ -67,7 +67,7 @@ pub fn setting(c: &Connection, key: &str) -> Option<String> {
 }
 
 /// Secret-backed settings the UI may write but never read back.
-const SECRET_SETTINGS: &[&str] = &["google_client_secret", "pexels_key"];
+const SECRET_SETTINGS: &[&str] = &["google_client_secret", "pexels_key", "pixabay_key"];
 const PLAIN_SETTINGS: &[&str] = &["google_client_id", "default_llm", "default_model"];
 
 #[derive(serde::Serialize)]
@@ -77,6 +77,7 @@ pub struct Settings {
     default_model: String,
     has_google_client_secret: bool,
     has_pexels_key: bool,
+    has_pixabay_key: bool,
 }
 
 #[tauri::command]
@@ -88,6 +89,7 @@ pub fn get_settings(db: State<Db>) -> Settings {
         default_model: setting(&c, "default_model").unwrap_or_default(),
         has_google_client_secret: has(&c, "google_client_secret"),
         has_pexels_key: has(&c, "pexels_key"),
+        has_pixabay_key: has(&c, "pixabay_key"),
     }
 }
 

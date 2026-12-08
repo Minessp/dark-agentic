@@ -4,7 +4,7 @@ use crate::{
     ai, data_dir,
     db::Db,
     library,
-    media::{kit, pexels, render, tts::{self, Word}},
+    media::{kit, pexels, render, stock, tts::{self, Word}},
     secrets,
 };
 use rusqlite::{params, OptionalExtension};
@@ -197,34 +197,47 @@ fn shot_len(style: &str) -> f64 {
     }
 }
 
-/// Downloads stock photos per scene; writes visuals.json = [[file, seconds], ...].
+fn stock_keys(app: &AppHandle) -> Result<stock::Keys, String> {
+    let db = app.state::<Db>();
+    let c = db.0.lock().unwrap();
+    Ok(stock::Keys { pixabay: secrets::get(&c, "pixabay_key")?, pexels: secrets::get(&c, "pexels_key")? })
+}
+
+/// Downloads stock photos per scene; writes visuals.json = [[file, seconds], ...]
+/// and appends the attributions some licenses require to the description.
 async fn step_visuals(app: &AppHandle, j: &Job, s: &Script) -> Result<(), String> {
     set_status(app, j.id, "visuals", "Buscando imagens…");
-    let key = {
-        let db = app.state::<Db>();
-        let c = db.0.lock().unwrap();
-        secrets::get(&c, "pexels_key")?.ok_or("Configure a chave grátis do Pexels em Config")?
-    };
+    let keys = stock_keys(app)?;
     let durations: Vec<f64> = read_json(&j.dir.join("durations.json")).ok_or("durations.json ausente")?;
     let scenes: Vec<&Scene> = s.scenes.iter().filter(|x| !x.narration.trim().is_empty()).collect();
-    let mut plan: Vec<(String, f64)> = vec![];
+    let (mut plan, mut credits): (Vec<(String, f64)>, Vec<String>) = (vec![], vec![]);
     for (i, (sc, d)) in scenes.iter().zip(&durations).enumerate() {
         set_progress(app, j.id, &format!("Imagens da cena {}/{}", i + 1, scenes.len()));
         let n = (d / shot_len(&j.mold.style)).ceil().max(1.0) as usize;
-        let mut urls = pexels::search(&key, &sc.query, j.short, n + 2).await?;
-        if urls.is_empty() {
-            urls = pexels::search(&key, &j.mold.niche, j.short, n + 2).await?;
+        let mut photos = stock::search(&keys, &sc.query, j.short, n + 2).await?;
+        if photos.is_empty() {
+            photos = stock::search(&keys, &j.mold.niche, j.short, n + 2).await?;
         }
-        if urls.is_empty() {
-            return Err(format!("Nenhuma imagem para \"{}\"", sc.query));
+        if photos.is_empty() {
+            return Err(format!("Nenhuma imagem livre para \"{}\"", sc.query));
         }
         for k in 0..n {
             let file = format!("img_{i:03}_{k}.jpg");
+            let photo = &photos[k % photos.len()];
             if !j.dir.join(&file).exists() {
-                pexels::download(&urls[k % urls.len()], &j.dir.join(&file)).await?;
+                pexels::download(&photo.url, &j.dir.join(&file)).await?;
             }
+            credits.extend(photo.credit.clone());
             plan.push((file, d / n as f64));
         }
+    }
+    credits.sort();
+    credits.dedup();
+    if !credits.is_empty() {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        let block = format!("\n\nCréditos das imagens:\n{}", credits.join("\n"));
+        c.execute("UPDATE videos SET description = coalesce(description, '') || ?1 WHERE id = ?2", params![block, j.id]).map_err(|e| e.to_string())?;
     }
     write_json(&j.dir.join("visuals.json"), &plan)
 }
@@ -257,17 +270,10 @@ async fn step_thumb(app: &AppHandle, j: &Job, s: &Script) -> Result<(), String> 
     set_status(app, j.id, "thumb", "Criando thumbnail…");
     let src = j.dir.join("thumb_src.jpg");
     if !src.exists() {
-        let key = {
-            let db = app.state::<Db>();
-            let c = db.0.lock().unwrap();
-            secrets::get(&c, "pexels_key")?
-        };
-        let url = match key {
-            Some(k) => pexels::search(&k, &s.thumb_query, false, 1).await.ok().and_then(|u| u.into_iter().next()),
-            None => None,
-        };
-        match url {
-            Some(u) => pexels::download(&u, &src).await?,
+        // Credit-free sources only: the thumbnail carries no attribution.
+        let photo = stock::search(&stock_keys(app)?, &s.thumb_query, false, 3).await.ok().and_then(|p| p.into_iter().find(|x| x.credit.is_none()));
+        match photo {
+            Some(p) => pexels::download(&p.url, &src).await?,
             None => {
                 std::fs::copy(j.dir.join("img_000_0.jpg"), &src).map_err(|e| e.to_string())?;
             }

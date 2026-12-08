@@ -254,7 +254,7 @@ fn status(app: &AppHandle) -> Result<Value, String> {
     if !["antigravity", "claude", "codex"].iter().any(|i| ok(i)) { missing.push("Nenhuma IA logada (Config)"); }
     if !ok("ffmpeg") { missing.push("FFmpeg com libx264 (winget install Gyan.FFmpeg)"); }
     if !ok("ytdlp") { missing.push("yt-dlp (winget install yt-dlp.yt-dlp)"); }
-    if !has("pexels_key") { missing.push("Chave do Pexels em Config (imagens dos vídeos)"); }
+    if !has("pixabay_key") && !has("pexels_key") { missing.push("Opcional: chave grátis do Pixabay em Config (sem ela, as imagens vêm do Wikimedia Commons, com menos variedade)"); }
     if !oauth { missing.push("Client ID/Secret do Google em Config (para conectar canais)"); }
     if channels == 0 { missing.push("Criar um canal (tela Canais)"); }
     if connected == 0 { missing.push("Conectar um canal ao YouTube (tela Canais, passo 4)"); }
@@ -266,7 +266,7 @@ fn status(app: &AppHandle) -> Result<Value, String> {
     Ok(json!({
         "missing": missing,
         "tools": tools.as_array().into_iter().flatten().map(|t| json!({ "id": t["id"], "installed": !t["path"].is_null(), "logged_in": t["logged_in"] })).collect::<Vec<_>>(),
-        "pexels_key": has("pexels_key"), "google_oauth": oauth,
+        "image_keys": { "pixabay": has("pixabay_key"), "pexels": has("pexels_key") }, "google_oauth": oauth,
         "channels": channels, "channels_connected": connected, "molds": molds, "videos_by_status": videos,
     }))
 }
