@@ -176,31 +176,58 @@ pub async fn run(
     drop(stdin); // EOF: CLI starts working
 
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut err_lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let (mut text, mut session, mut error) = (String::new(), None, None);
+    let mut last_stderr = String::new();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+
+    // Drain stdout and stderr concurrently: on Windows a full 4 KB stderr pipe deadlocks the child.
     let read = async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            for ev in p.parse_line(&line) {
-                match &ev {
-                    Event::Delta(t) => text.push_str(t),
-                    Event::Final(t) if text.is_empty() => text.push_str(t),
-                    Event::Session(id) => session = Some(id.clone()),
-                    Event::Error(e) => error = Some(e.clone()),
-                    _ => {}
-                }
-                on_event(&ev);
+        while !stdout_done || !stderr_done {
+            tokio::select! {
+                res = lines.next_line(), if !stdout_done => match res {
+                    Ok(Some(line)) => {
+                        let events = p.parse_line(&line);
+                        if events.is_empty() && !line.trim().is_empty() {
+                            on_event(&Event::Heartbeat);
+                        }
+                        for ev in events {
+                            match &ev {
+                                Event::Delta(t) => text.push_str(t),
+                                Event::Final(t) if text.is_empty() => text.push_str(t),
+                                Event::Session(id) => session = Some(id.clone()),
+                                Event::Error(e) => error = Some(e.clone()),
+                                _ => {}
+                            }
+                            on_event(&ev);
+                        }
+                    }
+                    _ => stdout_done = true,
+                },
+                res = err_lines.next_line(), if !stderr_done => match res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            last_stderr = trimmed.chars().take(220).collect();
+                            on_event(&Event::CliLog(last_stderr.clone()));
+                        }
+                    }
+                    _ => stderr_done = true,
+                },
             }
         }
     };
     tokio::time::timeout(timeout, read).await.map_err(|_| format!("{} excedeu {}s", p.tool_id(), timeout.as_secs()))?;
 
-    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    let status = child.wait().await.map_err(|e| e.to_string())?;
     tree.0 = None; // exited normally; its pid may be reused from here on
     if let Some(e) = error {
         return Err(e);
     }
     if text.is_empty() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{} não retornou texto. {}", p.tool_id(), err.lines().last().unwrap_or("")));
+        let code = status.code().map(|c| format!(" (exit {c})")).unwrap_or_default();
+        return Err(format!("{} não retornou texto{code}. {last_stderr}", p.tool_id()));
     }
     Ok((text, session))
 }
@@ -221,17 +248,21 @@ pub async fn run_json<T: DeserializeOwned>(p: Provider, model: Option<&str>, pro
 
 const AGENT_BRIEF: &str = "# Copiloto do Dark Hub\n\n\
 Você é o copiloto agêntico do Dark Hub, app desktop que opera canais dark (faceless) no YouTube: caça de ideias outlier, \
-canais, moldes (perfil de produção), roteiro, narração, edição, thumbnail, SEO, agendamento e analytics. \
+canais, moldes (perfil de produção), roteiro, narração, edição, thumbnail, SEO, playlists, agendamento e analytics. \
 Responda em português do Brasil, direto e prático.\n\n\
 ## Ferramentas\n\
 Você tem o servidor MCP `darkhub` para operar o Hub: hub_status, list_channels, create_channel, list_molds, save_mold, \
-hunt_ideas, list_ideas, list_videos, create_videos, update_video, retry_video, schedule_video, analytics. \
+hunt_ideas, list_ideas, list_videos, create_videos, update_video, retry_video, schedule_video, list_playlists, create_playlist, \
+add_to_playlist, analytics. \
 Use-as em vez de pedir para o usuário clicar. Comece por hub_status quando o usuário perguntar o que falta. \
 Arquivos anexados chegam como caminhos: leia-os com sua ferramenta de leitura.\n\n\
 ## Regras\n\
 - Confirme com o usuário antes de schedule_video e antes de create_videos com count > 1 (consome tempo e publica).\n\
-- Seja crítico com ideias: avalie demanda (outlier_x e views), saturação, RPM típico do nicho, se dá para ilustrar com fotos de stock, \
+- Em ideias, recomende APENAS vídeos virais do nicho lançados há no máximo 2 meses (`max_age_days=60`, padrão de `hunt_ideas` e `list_ideas`). \
+Só amplie o espaço de tempo (`max_age_days` maior ou `0` para sem limite) se o usuário pedir ou aprovar.\n\
+- Seja crítico com ideias: avalie demanda (outlier_x, views e recência), saturação, RPM típico do nicho, se dá para ilustrar com fotos de stock, \
 risco de política (conteúdo inautêntico, reupload, temas sensíveis) e potencial de série. Diga claramente quando uma ideia é fraca e por quê.\n\
+- Para playlists, verifique as existentes com `list_playlists` antes de duplicar; use `create_playlist` (com título, descrição SEO, privacidade e vídeos opcionais) e `add_to_playlist` para organizar séries no canal.\n\
 - Monetização sustentável: conteúdo original, nada de reupload ou cópia, respeito às políticas do YouTube.\n\
 - Ao agendar vários vídeos, espalhe os horários (ex.: 1 por dia por canal, 18h no fuso do público).\n";
 

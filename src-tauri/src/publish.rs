@@ -177,3 +177,156 @@ pub fn dashboard(db: State<Db>) -> Result<Vec<ChannelStats>, String> {
     }
     Ok(out)
 }
+
+#[derive(Serialize)]
+pub struct CreatePlaylistResult {
+    pub playlist: google::PlaylistInfo,
+    pub added_video_ids: Vec<String>,
+    pub add_errors: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct AddToPlaylistResult {
+    pub playlist_id: String,
+    pub added_video_ids: Vec<String>,
+    pub add_errors: Vec<String>,
+}
+
+fn ensure_channel_exists(c: &rusqlite::Connection, channel_id: i64) -> Result<(), String> {
+    let exists: bool = c
+        .query_row("SELECT exists(SELECT 1 FROM channels WHERE id = ?1)", [channel_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err(format!("Canal #{channel_id} não encontrado no Hub"));
+    }
+    Ok(())
+}
+
+/// Resolves Hub video IDs and raw YouTube video IDs into a deduplicated list of YouTube video IDs.
+fn resolve_youtube_video_ids(
+    c: &rusqlite::Connection,
+    video_ids: &[i64],
+    youtube_video_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    let mut push_unique = |yt: String| {
+        if !yt.is_empty() && !out.contains(&yt) {
+            out.push(yt);
+        }
+    };
+    for &vid in video_ids {
+        let row: Result<(Option<String>, Option<String>), _> =
+            c.query_row("SELECT youtube_video_id, title FROM videos WHERE id = ?1", [vid], |r| Ok((r.get(0)?, r.get(1)?)));
+        match row {
+            Ok((Some(yt), _)) if !yt.trim().is_empty() => push_unique(yt.trim().to_owned()),
+            Ok((_, title)) => {
+                let label = title.unwrap_or_else(|| format!("Vídeo #{vid}"));
+                return Err(format!("O vídeo #{vid} (\"{label}\") ainda não foi enviado ao YouTube"));
+            }
+            Err(_) => return Err(format!("Vídeo #{vid} não encontrado no Hub")),
+        }
+    }
+    for raw in youtube_video_ids {
+        push_unique(raw.trim().to_owned());
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn list_playlists(app: AppHandle, channel_id: i64) -> Result<Vec<google::PlaylistInfo>, String> {
+    {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        ensure_channel_exists(&c, channel_id)?;
+    }
+    google::list_playlists(&app, channel_id).await
+}
+
+#[tauri::command]
+pub async fn create_playlist(
+    app: AppHandle,
+    channel_id: i64,
+    title: String,
+    description: Option<String>,
+    privacy_status: Option<String>,
+    default_language: Option<String>,
+    video_ids: Option<Vec<i64>>,
+    youtube_video_ids: Option<Vec<String>>,
+) -> Result<CreatePlaylistResult, String> {
+    let privacy = google::normalize_privacy_status(privacy_status.as_deref())?;
+    let yt_videos = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        ensure_channel_exists(&c, channel_id)?;
+        resolve_youtube_video_ids(&c, video_ids.as_deref().unwrap_or(&[]), youtube_video_ids.as_deref().unwrap_or(&[]))?
+    };
+
+    let mut playlist = google::create_playlist(
+        &app,
+        channel_id,
+        &title,
+        description.as_deref().unwrap_or(""),
+        privacy,
+        default_language.as_deref(),
+    )
+    .await?;
+
+    let mut added_video_ids = vec![];
+    let mut add_errors = vec![];
+    for yt_id in yt_videos {
+        match google::add_video_to_playlist(&app, channel_id, &playlist.id, &yt_id, None).await {
+            Ok(_) => added_video_ids.push(yt_id),
+            Err(e) => add_errors.push(format!("{yt_id}: {e}")),
+        }
+    }
+    playlist.item_count = added_video_ids.len() as u64;
+    Ok(CreatePlaylistResult { playlist, added_video_ids, add_errors })
+}
+
+#[tauri::command]
+pub async fn add_to_playlist(
+    app: AppHandle,
+    channel_id: i64,
+    playlist_id: String,
+    video_ids: Option<Vec<i64>>,
+    youtube_video_ids: Option<Vec<String>>,
+    position: Option<u32>,
+) -> Result<AddToPlaylistResult, String> {
+    let yt_videos = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        ensure_channel_exists(&c, channel_id)?;
+        resolve_youtube_video_ids(&c, video_ids.as_deref().unwrap_or(&[]), youtube_video_ids.as_deref().unwrap_or(&[]))?
+    };
+    if yt_videos.is_empty() {
+        return Err("Informe ao menos um vídeo em video_ids ou youtube_video_ids".into());
+    }
+    let mut added_video_ids = vec![];
+    let mut add_errors = vec![];
+    for (idx, yt_id) in yt_videos.into_iter().enumerate() {
+        let pos = position.map(|p| p + idx as u32);
+        match google::add_video_to_playlist(&app, channel_id, &playlist_id, &yt_id, pos).await {
+            Ok(_) => added_video_ids.push(yt_id),
+            Err(e) => add_errors.push(format!("{yt_id}: {e}")),
+        }
+    }
+    Ok(AddToPlaylistResult { playlist_id, added_video_ids, add_errors })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_hub_and_youtube_video_ids_for_playlists() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute("INSERT INTO videos (id, format, status, title, youtube_video_id) VALUES (1, 'long', 'published', 'Ep 1', 'ytAAA')", []).unwrap();
+        c.execute("INSERT INTO videos (id, format, status, title, youtube_video_id) VALUES (2, 'long', 'ready', 'Ep 2', NULL)", []).unwrap();
+
+        let ids = resolve_youtube_video_ids(&c, &[1], &["ytBBB".into(), "ytAAA".into()]).unwrap();
+        assert_eq!(ids, vec!["ytAAA", "ytBBB"]);
+
+        assert!(resolve_youtube_video_ids(&c, &[2], &[]).is_err(), "unuploaded video must fail clearly");
+        assert!(resolve_youtube_video_ids(&c, &[99], &[]).is_err(), "missing video must fail clearly");
+    }
+}

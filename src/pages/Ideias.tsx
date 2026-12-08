@@ -1,48 +1,192 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Radar, Wand2 } from "lucide-react";
+import { Calendar, Radar, Wand2 } from "lucide-react";
 import { useState } from "react";
 import { Button, Empty, ErrorNote, fmt, Header, input } from "../ui";
 import type { Mold } from "./Moldes";
 
-type Idea = { id: number; niche: string; video_id: string; title: string; channel_title: string; views: number; outlier_x: number | null };
+type Idea = {
+  id: number;
+  niche: string;
+  video_id: string;
+  title: string;
+  channel_title: string;
+  views: number;
+  outlier_x: number | null;
+  published_at: string | null;
+};
+
+type WindowPreset = "30" | "60" | "90" | "180" | "365" | "0" | "custom";
+
+const WINDOW_OPTIONS: { value: WindowPreset; label: string }[] = [
+  { value: "30", label: "Último mês (30d)" },
+  { value: "60", label: "Até 2 meses (padrão)" },
+  { value: "90", label: "Até 3 meses" },
+  { value: "180", label: "Até 6 meses" },
+  { value: "365", label: "Último ano" },
+  { value: "0", label: "Qualquer período" },
+  { value: "custom", label: "Personalizado…" },
+];
+
+function formatPublishedAt(iso: string | null): string | null {
+  if (!iso) return null;
+  const parsed = new Date(`${iso}T12:00:00`);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  const days = Math.max(0, Math.round((Date.now() - parsed.getTime()) / 86_400_000));
+  if (days === 0) return "hoje";
+  if (days === 1) return "há 1 dia";
+  if (days < 30) return `há ${days} dias`;
+  const months = Math.round(days / 30);
+  if (months < 12) return months === 1 ? "há 1 mês" : `há ${months} meses`;
+  return parsed.toLocaleDateString("pt-BR", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function periodSummary(days: number): string {
+  if (days === 0) return "qualquer período";
+  if (days === 60) return "últimos 2 meses";
+  if (days % 30 === 0 && days >= 30) {
+    const m = days / 30;
+    return m === 1 ? "último mês" : `últimos ${m} meses`;
+  }
+  return `últimos ${days} dias`;
+}
 
 export default function Ideias({ onProduced }: { onProduced: () => void }) {
   const qc = useQueryClient();
   const [niche, setNiche] = useState("");
   const [filter, setFilter] = useState<string | null>(null);
+  const [preset, setPreset] = useState<WindowPreset>("60");
+  const [customMonths, setCustomMonths] = useState(4);
+
+  const maxAgeDays = preset === "custom" ? Math.max(1, Math.min(120, customMonths)) * 30 : Number(preset);
+
   const niches = useQuery({ queryKey: ["niches"], queryFn: () => invoke<string[]>("list_niches") });
-  const ideas = useQuery({ queryKey: ["ideas", filter], queryFn: () => invoke<Idea[]>("list_ideas", { niche: filter }) });
+  const ideas = useQuery({
+    queryKey: ["ideas", filter, maxAgeDays],
+    queryFn: () => invoke<Idea[]>("list_ideas", { niche: filter, maxAgeDays }),
+  });
   const molds = useQuery({ queryKey: ["molds"], queryFn: () => invoke<Mold[]>("list_molds") });
 
   const hunt = useMutation({
-    mutationFn: (n: string) => invoke<Idea[]>("hunt_ideas", { niche: n, count: 30 }),
-    onSuccess: (_, n) => { setFilter(n); qc.invalidateQueries({ queryKey: ["ideas"] }); qc.invalidateQueries({ queryKey: ["niches"] }); },
+    mutationFn: (n: string) => invoke<Idea[]>("hunt_ideas", { niche: n, count: 30, maxAgeDays }),
+    onSuccess: (_, n) => {
+      setFilter(n);
+      qc.invalidateQueries({ queryKey: ["ideas"] });
+      qc.invalidateQueries({ queryKey: ["niches"] });
+    },
   });
 
   return (
     <div className="flex h-full flex-col">
-      <Header title="Caça de ideias" sub="Vídeos que performaram muito acima da média do próprio canal (outliers).">
-        <form onSubmit={(e) => { e.preventDefault(); if (niche.trim()) hunt.mutate(niche.trim()); }} className="flex gap-2">
-          <input className={`${input} w-72`} value={niche} onChange={(e) => setNiche(e.target.value)} placeholder="Nicho, em qualquer idioma" />
-          <Button variant="primary" busy={hunt.isPending} disabled={!niche.trim()}><Radar size={14} /> Caçar</Button>
+      <Header title="Caça de ideias" sub={`Vídeos virais (outliers) do nicho lançados nos ${periodSummary(maxAgeDays)}.`}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (niche.trim()) hunt.mutate(niche.trim());
+          }}
+          className="flex w-full flex-wrap items-center gap-2 sm:w-auto"
+        >
+          <input
+            className={`${input} flex-1 sm:w-56 sm:flex-none lg:w-64`}
+            value={niche}
+            onChange={(e) => setNiche(e.target.value)}
+            placeholder="Nicho, em qualquer idioma"
+          />
+          <div className="flex flex-1 items-center gap-1.5 sm:flex-none">
+            <select
+              aria-label="Período máximo de lançamento"
+              className={`${input} w-full sm:w-44`}
+              value={preset}
+              onChange={(e) => setPreset(e.target.value as WindowPreset)}
+            >
+              {WINDOW_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            {preset === "custom" && (
+              <label className="flex shrink-0 items-center gap-1 text-[12px] text-mute">
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  aria-label="Meses"
+                  className={`${input} w-16 font-mono tabular-nums`}
+                  value={customMonths}
+                  onChange={(e) => setCustomMonths(Math.max(1, Math.min(120, Number(e.target.value) || 1)))}
+                />
+                <span>meses</span>
+              </label>
+            )}
+          </div>
+          <Button variant="primary" busy={hunt.isPending} disabled={!niche.trim()}>
+            <Radar size={14} /> Caçar
+          </Button>
         </form>
       </Header>
-      {!!niches.data?.length && (
-        <div className="flex flex-wrap gap-1.5 border-b border-line px-7 py-2.5">
-          {[null, ...niches.data].map((n) => (
-            <button key={n ?? "all"} onClick={() => setFilter(n)} className={`rounded-full px-2.5 py-0.5 text-[12px] ${filter === n ? "bg-raised text-white" : "text-mute hover:text-white"}`}>
-              {n ?? "Todos"}
-            </button>
-          ))}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5 sm:px-6 lg:px-7">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {!!niches.data?.length &&
+            [null, ...niches.data].map((n) => (
+              <button
+                key={n ?? "all"}
+                onClick={() => setFilter(n)}
+                className={`rounded-full px-2.5 py-0.5 text-[12px] transition-colors ${
+                  filter === n ? "bg-raised font-medium text-fg ring-1 ring-line" : "text-mute hover:text-fg"
+                }`}
+              >
+                {n ?? "Todos"}
+              </button>
+            ))}
         </div>
-      )}
-      <div className="flex-1 overflow-y-auto px-7 py-5">
-        <ErrorNote error={hunt.error} />
-        {hunt.isPending && <p className="mb-4 text-[13px] text-mute">Buscando vídeos e comparando com a média de cada canal… (cerca de 30 s)</p>}
-        {ideas.data?.length === 0 && !hunt.isPending && <Empty>Digite um nicho e clique em Caçar.</Empty>}
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-4">
+        <div className="flex items-center gap-1.5 text-[12px] text-mute">
+          <Calendar size={12} className="text-ember" />
+          <span>Janela: {periodSummary(maxAgeDays)}</span>
+          {maxAgeDays === 60 && (
+            <button
+              onClick={() => setPreset("180")}
+              className="ml-1 text-ember underline-offset-2 hover:underline"
+            >
+              Ampliar período
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 lg:px-7">
+        <div className="mb-3">
+          <ErrorNote error={hunt.error} />
+        </div>
+        {hunt.isPending && (
+          <p className="mb-4 text-[13px] text-mute">
+            Buscando vídeos virais ({periodSummary(maxAgeDays)}) e comparando com a média de cada canal… (cerca de 30 s)
+          </p>
+        )}
+        {ideas.data?.length === 0 && !hunt.isPending && (
+          <Empty>
+            <div className="flex max-w-md flex-col items-center gap-3">
+              <p>
+                {filter
+                  ? `Nenhum vídeo viral salvo para "${filter}" nos ${periodSummary(maxAgeDays)}.`
+                  : `Digite um nicho e clique em Caçar para encontrar vídeos virais (${periodSummary(maxAgeDays)}).`}
+              </p>
+              {maxAgeDays > 0 && (
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button onClick={() => setPreset(maxAgeDays < 180 ? "180" : "365")}>
+                    Ampliar para {maxAgeDays < 180 ? "6 meses" : "1 ano"}
+                  </Button>
+                  <Button variant="ghost" onClick={() => setPreset("0")}>
+                    Qualquer período
+                  </Button>
+                </div>
+              )}
+            </div>
+          </Empty>
+        )}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(auto-fill,minmax(250px,1fr))]">
           {ideas.data?.map((i) => <Card key={i.id} idea={i} molds={molds.data ?? []} onProduced={onProduced} />)}
         </div>
       </div>
@@ -52,29 +196,62 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
 
 function Card({ idea, molds, onProduced }: { idea: Idea; molds: Mold[]; onProduced: () => void }) {
   const [mold, setMold] = useState<number | "">("");
-  const produce = useMutation({ mutationFn: () => invoke("create_videos", { moldId: mold, ideaId: idea.id, topic: null, count: 1 }), onSuccess: onProduced });
+  const produce = useMutation({
+    mutationFn: () => invoke("create_videos", { moldId: mold, ideaId: idea.id, topic: null, count: 1 }),
+    onSuccess: onProduced,
+  });
   const x = idea.outlier_x;
   const hot = x != null && x >= 3;
+  const age = formatPublishedAt(idea.published_at);
 
   return (
-    <article className="flex flex-col overflow-hidden rounded-lg border border-line bg-panel">
-      <button onClick={() => openUrl(`https://www.youtube.com/watch?v=${idea.video_id}`)} className="relative aspect-video bg-raised">
-        <img src={`https://i.ytimg.com/vi/${idea.video_id}/mqdefault.jpg`} className="size-full object-cover" alt="" loading="lazy" />
+    <article className="flex flex-col overflow-hidden rounded-lg border border-line bg-panel transition-colors hover:border-mute/40">
+      <button
+        onClick={() => openUrl(`https://www.youtube.com/watch?v=${idea.video_id}`)}
+        aria-label={`Abrir "${idea.title}" no YouTube`}
+        className="relative aspect-video bg-raised"
+      >
+        <img src={`https://i.ytimg.com/vi/${idea.video_id}/mqdefault.jpg`} className="size-full object-cover" alt={idea.title} loading="lazy" />
         {x != null && (
-          <span className={`absolute top-2 left-2 rounded px-1.5 py-0.5 font-mono text-[12px] font-semibold ${hot ? "bg-chroma text-ink" : "bg-black/70 text-white"}`}>
+          <span
+            className={`absolute top-2 left-2 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+              hot ? "bg-ember text-ink" : "bg-black/75 text-fg"
+            }`}
+          >
             {x.toFixed(1)}x
+          </span>
+        )}
+        {age && (
+          <span className="absolute right-2 bottom-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-fg/90">
+            {age}
           </span>
         )}
       </button>
       <div className="flex flex-1 flex-col gap-1 p-3">
-        <h3 className="line-clamp-2 text-[13px] leading-snug select-text">{idea.title}</h3>
-        <p className="text-[12px] text-mute">{idea.channel_title} · {fmt(idea.views)} views</p>
-        <div className="mt-auto flex gap-1.5 pt-2">
-          <select className={`${input} min-w-0 flex-1 py-1 text-[12px]`} value={mold} onChange={(e) => setMold(e.target.value ? Number(e.target.value) : "")}>
+        <h3 className="line-clamp-2 text-[13.5px] font-medium leading-snug text-fg select-text">{idea.title}</h3>
+        <p className="truncate font-mono text-[11.5px] text-mute tabular-nums">
+          {idea.channel_title} · {fmt(idea.views)} views
+        </p>
+        <div className="mt-auto flex gap-1.5 pt-2.5">
+          <select
+            className={`${input} min-w-0 flex-1 py-1 text-[12px]`}
+            value={mold}
+            onChange={(e) => setMold(e.target.value ? Number(e.target.value) : "")}
+          >
             <option value="">{molds.length ? "Escolha um molde" : "Crie um molde antes"}</option>
-            {molds.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            {molds.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
           </select>
-          <Button variant="primary" className="px-2 py-1 text-[12px]" disabled={mold === ""} busy={produce.isPending} onClick={() => produce.mutate()}>
+          <Button
+            variant="primary"
+            className="px-2.5 py-1 text-[12px]"
+            disabled={mold === ""}
+            busy={produce.isPending}
+            onClick={() => produce.mutate()}
+          >
             <Wand2 size={13} /> Produzir
           </Button>
         </div>

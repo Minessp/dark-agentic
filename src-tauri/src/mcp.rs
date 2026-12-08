@@ -1,7 +1,7 @@
 //! MCP server (Streamable HTTP, JSON responses only) living inside the app, so the chat agent
 //! (Antigravity, Claude Code or Codex) can operate the Hub with tools.
 //! Bound to 127.0.0.1; every request needs the token from the URL and no browser Origin.
-use crate::{db::Db, ideas, library, pipeline, publish, secrets, tools};
+use crate::{chat, db::Db, ideas, library, pipeline, publish, secrets, tools};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
@@ -86,12 +86,16 @@ fn handle(app: &AppHandle, mut req: tiny_http::Request, token: &str) {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "dark-hub", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Ferramentas do Dark Hub. Comece por hub_status para saber o que falta. Confirme com o usuário antes de schedule_video e de create_videos com count > 1."
+            "instructions": "Ferramentas do Dark Hub. Comece por hub_status para saber o que falta. Em ideias, recomende apenas vídeos virais lançados há no máximo 2 meses (max_age_days=60, padrão), ampliando o período só se o usuário pedir. Você também pode listar/criar playlists e adicionar vídeos com list_playlists, create_playlist e add_to_playlist. Confirme com o usuário antes de schedule_video e de create_videos com count > 1."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
         "tools/call" => {
-            let out = call(app, params["name"].as_str().unwrap_or_default(), params.get("arguments").cloned().unwrap_or(json!({})));
+            let tool_name = params["name"].as_str().unwrap_or_default();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            chat::mcp_tool_start(app, tool_name, &args);
+            let out = call(app, tool_name, args);
+            chat::mcp_tool_finish(app, tool_name, out.is_ok());
             Ok(match out {
                 Ok(v) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap() }] }),
                 Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
@@ -128,9 +132,58 @@ fn tool_list() -> Vec<Value> {
             }),
             &[],
         ),
-        tool("hunt_ideas", "Busca vídeos do nicho no YouTube e calcula outlier_x = views / mediana do canal. Demora ~30 s.", json!({ "niche": {"type":"string"}, "count": {"type":"integer","minimum":5,"maximum":60} }), &["niche"]),
-        tool("list_ideas", "Ideias já caçadas, das mais outlier para as menos.", json!({ "niche": {"type":"string"} }), &[]),
+        tool(
+            "hunt_ideas",
+            "Busca vídeos virais (outliers) do nicho no YouTube e calcula outlier_x = views / mediana do canal. Por padrão limita a vídeos lançados há no máximo 60 dias (2 meses); aumente max_age_days (ou use 0 para sem limite) apenas se o usuário pedir para ampliar o período. Demora ~30 s.",
+            json!({
+                "niche": {"type":"string"},
+                "count": {"type":"integer","minimum":5,"maximum":60},
+                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."}
+            }),
+            &["niche"],
+        ),
+        tool(
+            "list_ideas",
+            "Lista ideias virais já caçadas, das mais outlier para as menos. Por padrão retorna apenas vídeos lançados há no máximo 60 dias (2 meses); passe max_age_days maior (ou 0 para sem limite) se o usuário quiser ampliar o período.",
+            json!({
+                "niche": {"type":"string"},
+                "max_age_days": {"type":"integer","minimum":0,"maximum":3650,"description":"Idade máxima do vídeo em dias (padrão 60 = 2 meses; 0 = sem limite)."}
+            }),
+            &[],
+        ),
         tool("list_videos", "Vídeos do Hub. Filtro opcional por status: idea|script|voice|visuals|render|thumb|ready|scheduled|published|failed.", json!({ "status": {"type":"string"} }), &[]),
+        tool(
+            "list_playlists",
+            "Lista as playlists existentes de um canal conectado ao YouTube.",
+            json!({ "channel_id": id }),
+            &["channel_id"],
+        ),
+        tool(
+            "create_playlist",
+            "Cria uma playlist em um canal conectado ao YouTube e opcionalmente já adiciona vídeos enviados (via video_ids do Hub ou youtube_video_ids). privacy_status: public|unlisted|private (padrão public).",
+            json!({
+                "channel_id": id,
+                "title": {"type":"string"},
+                "description": {"type":"string"},
+                "privacy_status": {"type":"string","enum":["public","unlisted","private"]},
+                "default_language": {"type":"string"},
+                "video_ids": {"type":"array","items":{"type":"integer"},"description":"IDs de vídeos do Hub já enviados ao YouTube."},
+                "youtube_video_ids": {"type":"array","items":{"type":"string"},"description":"IDs de vídeos do YouTube (ex.: dQw4w9WgXcQ)."}
+            }),
+            &["channel_id", "title"],
+        ),
+        tool(
+            "add_to_playlist",
+            "Adiciona um ou mais vídeos (via video_ids do Hub já enviados ao YouTube ou youtube_video_ids) a uma playlist existente do canal.",
+            json!({
+                "channel_id": id,
+                "playlist_id": {"type":"string"},
+                "video_ids": {"type":"array","items":{"type":"integer"}},
+                "youtube_video_ids": {"type":"array","items":{"type":"string"}},
+                "position": {"type":"integer","minimum":0}
+            }),
+            &["channel_id", "playlist_id"],
+        ),
         tool(
             "create_videos",
             "Cria vídeos a partir de um molde e coloca na fila de produção (roteiro, narração, imagens, render, thumb). Use topic OU idea_id. count = quantos vídeos por formato.",
@@ -184,10 +237,14 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
             val(library::save_mold(app.state(), mold)).map(|id| json!({ "id": id }))
         }
         "hunt_ideas" => {
-            let list = block(ideas::hunt_ideas(app.clone(), text("niche").unwrap_or_default(), a["count"].as_u64().map(|c| c as u32)))?;
+            let max_age = a["max_age_days"].as_u64().map(|d| d as u32);
+            let list = block(ideas::hunt_ideas(app.clone(), text("niche").unwrap_or_default(), a["count"].as_u64().map(|c| c as u32), max_age))?;
             Ok(json!(list.into_iter().take(20).collect::<Vec<_>>()))
         }
-        "list_ideas" => Ok(json!(ideas::list_ideas(app.state(), text("niche"))?.into_iter().take(40).collect::<Vec<_>>())),
+        "list_ideas" => {
+            let max_age = a["max_age_days"].as_u64().map(|d| d as u32);
+            Ok(json!(ideas::list_ideas(app.state(), text("niche"), max_age)?.into_iter().take(40).collect::<Vec<_>>()))
+        }
         "list_videos" => {
             let status = text("status");
             let v = val(pipeline::list_videos(app.clone(), app.state()))?;
@@ -197,9 +254,45 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
                 .flatten()
                 .filter(|x| status.as_deref().is_none_or(|s| x["status"] == s))
                 .map(|x| json!({ "id": x["id"], "title": x["title"], "format": x["format"], "status": x["status"], "channel": x["channel_name"],
-                                 "mold": x["mold_name"], "progress": x["progress"], "error": x["error"], "publish_at": x["publish_at"] }))
+                                 "mold": x["mold_name"], "progress": x["progress"], "error": x["error"], "publish_at": x["publish_at"],
+                                 "youtube_video_id": x["youtube_video_id"] }))
                 .collect();
             Ok(json!(compact))
+        }
+        "list_playlists" => {
+            let channel_id = int("channel_id").ok_or("channel_id obrigatório")?;
+            val(block(publish::list_playlists(app.clone(), channel_id)))
+        }
+        "create_playlist" => {
+            let channel_id = int("channel_id").ok_or("channel_id obrigatório")?;
+            let title = text("title").ok_or("title obrigatório")?;
+            let video_ids = a.get("video_ids").and_then(|v| serde_json::from_value::<Vec<i64>>(v.clone()).ok());
+            let youtube_video_ids = a.get("youtube_video_ids").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+            val(block(publish::create_playlist(
+                app.clone(),
+                channel_id,
+                title,
+                text("description"),
+                text("privacy_status"),
+                text("default_language"),
+                video_ids,
+                youtube_video_ids,
+            )))
+        }
+        "add_to_playlist" => {
+            let channel_id = int("channel_id").ok_or("channel_id obrigatório")?;
+            let playlist_id = text("playlist_id").ok_or("playlist_id obrigatório")?;
+            let video_ids = a.get("video_ids").and_then(|v| serde_json::from_value::<Vec<i64>>(v.clone()).ok());
+            let youtube_video_ids = a.get("youtube_video_ids").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+            let position = a["position"].as_u64().map(|p| p as u32);
+            val(block(publish::add_to_playlist(
+                app.clone(),
+                channel_id,
+                playlist_id,
+                video_ids,
+                youtube_video_ids,
+                position,
+            )))
         }
         "create_videos" => val(pipeline::create_videos(app.clone(), int("mold_id").ok_or("mold_id obrigatório")?, int("idea_id"), text("topic"), a["count"].as_u64().map(|c| c as u32)))
             .map(|ids| json!({ "queued_video_ids": ids })),

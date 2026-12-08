@@ -31,6 +31,7 @@ pub fn run() {
             let conn = db::open(&dir.join("hub.db"))?;
             app.manage(db::Db(std::sync::Mutex::new(conn)));
             ai::init_workdir();
+            chat::cleanup_orphaned(app.handle());
             pipeline::resume_unfinished(app.handle());
             if let Err(e) = mcp::start(app.handle()) {
                 eprintln!("MCP server off: {e}");
@@ -45,6 +46,7 @@ pub fn run() {
             chat::chat_delete,
             chat::chat_messages,
             chat::chat_send,
+            chat::chat_save_attachment,
             chat::chat_unqueue,
             chat::chat_stop,
             ai::list_models,
@@ -73,6 +75,9 @@ pub fn run() {
             publish::publish_video,
             publish::sync_analytics,
             publish::dashboard,
+            publish::list_playlists,
+            publish::create_playlist,
+            publish::add_to_playlist,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

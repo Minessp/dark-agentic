@@ -1,6 +1,7 @@
 //! Google OAuth (desktop loopback + PKCE) and YouTube Data / Analytics API calls.
 use crate::{db::Db, secrets};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -251,4 +252,155 @@ pub async fn analytics(app: &AppHandle, channel_id: i64, start: &str, end: &str)
 pub async fn subscribers(app: &AppHandle, channel_id: i64) -> Result<Option<i64>, String> {
     let v = get(app, channel_id, &format!("{API}/channels"), &[("part", "statistics"), ("mine", "true")]).await?;
     Ok(v["items"][0]["statistics"]["subscriberCount"].as_str().and_then(|s| s.parse().ok()))
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistInfo {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub privacy_status: String,
+    pub item_count: u64,
+    pub url: String,
+}
+
+pub fn normalize_privacy_status(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("public") => Ok("public"),
+        Some("unlisted") => Ok("unlisted"),
+        Some("private") => Ok("private"),
+        Some(other) => Err(format!("privacy_status inválido: '{other}' (use public, unlisted ou private)")),
+    }
+}
+
+fn build_playlist_body(title: &str, description: &str, privacy_status: &str, default_language: Option<&str>) -> Result<Value, String> {
+    let title: String = title.trim().chars().take(150).collect();
+    if title.is_empty() {
+        return Err("Título da playlist obrigatório".into());
+    }
+    let description: String = description.trim().chars().take(5000).collect();
+    let mut snippet = json!({
+        "title": title,
+        "description": description,
+    });
+    if let Some(lang) = default_language.map(str::trim).filter(|s| !s.is_empty()) {
+        snippet["defaultLanguage"] = json!(lang);
+    }
+    Ok(json!({
+        "snippet": snippet,
+        "status": { "privacyStatus": privacy_status }
+    }))
+}
+
+fn parse_playlist_info(v: &Value) -> Option<PlaylistInfo> {
+    let id = v["id"].as_str()?.to_owned();
+    Some(PlaylistInfo {
+        url: format!("https://www.youtube.com/playlist?list={id}"),
+        id,
+        title: v["snippet"]["title"].as_str().unwrap_or_default().to_owned(),
+        description: v["snippet"]["description"].as_str().unwrap_or_default().to_owned(),
+        privacy_status: v["status"]["privacyStatus"].as_str().unwrap_or("private").to_owned(),
+        item_count: v["contentDetails"]["itemCount"].as_u64().unwrap_or(0),
+    })
+}
+
+pub async fn list_playlists(app: &AppHandle, channel_id: i64) -> Result<Vec<PlaylistInfo>, String> {
+    let v = get(
+        app,
+        channel_id,
+        &format!("{API}/playlists"),
+        &[("part", "snippet,status,contentDetails"), ("mine", "true"), ("maxResults", "50")],
+    )
+    .await?;
+    Ok(v["items"].as_array().into_iter().flatten().filter_map(parse_playlist_info).collect())
+}
+
+pub async fn create_playlist(
+    app: &AppHandle,
+    channel_id: i64,
+    title: &str,
+    description: &str,
+    privacy_status: &str,
+    default_language: Option<&str>,
+) -> Result<PlaylistInfo, String> {
+    let body = build_playlist_body(title, description, privacy_status, default_language)?;
+    let tok = access_token(app, channel_id).await?;
+    let res = HTTP
+        .post(format!("{API}/playlists?part=snippet,status"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let v = check(res).await?;
+    parse_playlist_info(&v).ok_or_else(|| "YouTube não retornou o ID da playlist criada".into())
+}
+
+pub async fn add_video_to_playlist(
+    app: &AppHandle,
+    channel_id: i64,
+    playlist_id: &str,
+    youtube_video_id: &str,
+    position: Option<u32>,
+) -> Result<String, String> {
+    let playlist_id = playlist_id.trim();
+    let youtube_video_id = youtube_video_id.trim();
+    if playlist_id.is_empty() {
+        return Err("playlist_id obrigatório".into());
+    }
+    if youtube_video_id.is_empty() {
+        return Err("youtube_video_id obrigatório".into());
+    }
+    let mut snippet = json!({
+        "playlistId": playlist_id,
+        "resourceId": {
+            "kind": "youtube#video",
+            "videoId": youtube_video_id,
+        }
+    });
+    if let Some(pos) = position {
+        snippet["position"] = json!(pos);
+    }
+    let body = json!({ "snippet": snippet });
+    let tok = access_token(app, channel_id).await?;
+    let res = HTTP
+        .post(format!("{API}/playlistItems?part=snippet"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let v = check(res).await?;
+    v["id"].as_str().map(str::to_owned).ok_or_else(|| "YouTube não retornou o ID do item na playlist".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_validation_and_body_building() {
+        assert_eq!(normalize_privacy_status(None).unwrap(), "public");
+        assert_eq!(normalize_privacy_status(Some("unlisted")).unwrap(), "unlisted");
+        assert_eq!(normalize_privacy_status(Some("private")).unwrap(), "private");
+        assert!(normalize_privacy_status(Some("secret")).is_err());
+
+        assert!(build_playlist_body("   ", "", "public", None).is_err());
+        let body = build_playlist_body("  Mistérios do Oceano ", "Série completa", "unlisted", Some("pt-BR")).unwrap();
+        assert_eq!(body["snippet"]["title"], "Mistérios do Oceano");
+        assert_eq!(body["snippet"]["description"], "Série completa");
+        assert_eq!(body["snippet"]["defaultLanguage"], "pt-BR");
+        assert_eq!(body["status"]["privacyStatus"], "unlisted");
+
+        let parsed = parse_playlist_info(&json!({
+            "id": "PL12345",
+            "snippet": { "title": "Série A", "description": "Desc" },
+            "status": { "privacyStatus": "public" },
+            "contentDetails": { "itemCount": 4 }
+        }))
+        .unwrap();
+        assert_eq!(parsed.id, "PL12345");
+        assert_eq!(parsed.item_count, 4);
+        assert_eq!(parsed.url, "https://www.youtube.com/playlist?list=PL12345");
+    }
 }
