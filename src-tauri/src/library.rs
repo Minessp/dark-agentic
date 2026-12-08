@@ -19,6 +19,7 @@ pub struct Channel {
     pub identity: serde_json::Value,
     pub subscribers: Option<i64>,
     pub connected: bool,
+    pub has_previous_identity: bool,
     pub banner: Option<String>,
     pub avatar: Option<String>,
 }
@@ -58,12 +59,13 @@ pub fn channels(c: &Connection) -> rusqlite::Result<Vec<Channel>> {
             Ok(Channel {
                 id: r.get(0)?, name: r.get(1)?, handle: r.get(2)?, youtube_channel_id: r.get(3)?,
                 identity: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                subscribers: r.get(5)?, connected: false, banner: None, avatar: None,
+                subscribers: r.get(5)?, connected: false, has_previous_identity: false, banner: None, avatar: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
     for ch in &mut list {
         ch.connected = crate::secrets::has(c, &format!("yt_refresh:{}", ch.id));
+        ch.has_previous_identity = crate::secrets::setting(c, &format!("channel_prev_identity:{}", ch.id)).is_some();
     }
     Ok(list)
 }
@@ -125,6 +127,7 @@ pub fn delete_channel(db: State<Db>, id: i64) -> R<()> {
     let c = db.0.lock().unwrap();
     // Tokens and vault go with the channel.
     c.execute("DELETE FROM secrets WHERE key IN (?1, ?2)", params![format!("yt_refresh:{id}"), format!("vault:{id}")]).map_err(err)?;
+    c.execute("DELETE FROM settings WHERE key = ?1", [format!("channel_prev_identity:{id}")]).map_err(err)?;
     c.execute("DELETE FROM channels WHERE id = ?1", [id]).map(|_| ()).map_err(err)
 }
 

@@ -42,8 +42,8 @@
   }
   h1, h2, h3 { text-wrap: balance; }
   p { text-wrap: pretty; }
-  ::selection { background: color-mix(in oklab, var(--color-ember) 34%, transparent); }
-  :focus-visible { outline: 2px solid var(--color-ember); outline-offset: 2px; }
+  ::selection { background: color-mix(in oklab, var(--color-fg) 22%, transparent); }
+  :focus-visible { outline: 2px solid color-mix(in oklab, var(--color-fg) 65%, transparent); outline-offset: 2px; }
 
   /* Scrollbars: thin, rounded, visible only as much as needed. */
   * { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }

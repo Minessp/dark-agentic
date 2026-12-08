@@ -22,6 +22,8 @@ pub enum Event {
     Heartbeat,
     /// Meaningful stderr line from the CLI (retries, warnings, permission notes).
     CliLog(String),
+    /// Total context tokens observed on the latest model turn (input + cached).
+    Usage(u64),
     Error(String),
 }
 
@@ -31,6 +33,18 @@ fn json(line: &str) -> Option<Value> {
 
 fn s(v: &Value) -> Option<String> {
     v.as_str().filter(|x| !x.is_empty()).map(str::to_owned)
+}
+
+fn context_tokens(usage: &Value) -> Option<u64> {
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = usage["cache_read_tokens"]
+        .as_u64()
+        .or_else(|| usage["cache_read_input_tokens"].as_u64())
+        .or_else(|| usage["cached_input_tokens"].as_u64())
+        .unwrap_or(0);
+    let cache_create = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let total = input + cache_read + cache_create;
+    (total > 0).then_some(total)
 }
 
 fn short_path(p: &str) -> String {
@@ -88,6 +102,9 @@ pub fn claude(line: &str) -> Vec<Event> {
             }
         }
         Some("assistant") => {
+            if let Some(tok) = context_tokens(&v["message"]["usage"]) {
+                out.push(Event::Usage(tok));
+            }
             // Full assistant message snapshots carry tool_use inputs (e.g. niche, path).
             if let Some(blocks) = v["message"]["content"].as_array() {
                 for b in blocks {
@@ -107,6 +124,9 @@ pub fn claude(line: &str) -> Vec<Event> {
         }
         _ => {
             // Final result line (`type: result`, or untyped in newer builds).
+            if let Some(tok) = context_tokens(&v["usage"]) {
+                out.push(Event::Usage(tok));
+            }
             if let Some(r) = s(&v["result"]) {
                 if v["is_error"].as_bool() == Some(true) {
                     out.push(Event::Error(r));
@@ -137,6 +157,9 @@ pub fn antigravity(line: &str) -> Vec<Event> {
                     }
                     if let Some(d) = s(&st["text_delta"]) {
                         out.push(Event::Delta(d));
+                    }
+                    if let Some(tok) = context_tokens(&st["usage"]) {
+                        out.push(Event::Usage(tok));
                     }
                     out
                 }
@@ -182,6 +205,9 @@ pub fn antigravity(line: &str) -> Vec<Event> {
         Some("result") => {
             let r = &v["result"];
             let mut out: Vec<Event> = s(&r["conversation_id"]).map(Event::Session).into_iter().collect();
+            if let Some(tok) = context_tokens(&r["usage"]) {
+                out.push(Event::Usage(tok));
+            }
             if r["status"] == "SUCCESS" {
                 out.extend(s(&r["response"]).map(Event::Final));
             } else {
@@ -215,6 +241,7 @@ pub fn codex(line: &str) -> Vec<Event> {
             .map(|name| Event::ToolDone(format_tool_call(name, tool_detail(&item["arguments"]))))
             .into_iter()
             .collect(),
+        Some("turn.completed") => context_tokens(&v["usage"]).map(Event::Usage).into_iter().collect(),
         Some("turn.failed") | Some("error") => {
             vec![Event::Error(s(&v["error"]["message"]).or_else(|| s(&v["message"])).unwrap_or_else(|| "erro do Codex".into()))]
         }

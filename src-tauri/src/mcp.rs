@@ -33,7 +33,11 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let app = app.clone();
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
-            handle(&app, req, &token);
+            let app = app.clone();
+            let token = token.clone();
+            // Dispatch onto Tokio's warm multi-core blocking pool so parallel MCP calls
+            // scale across all CPU threads without per-request OS thread creation overhead.
+            tauri::async_runtime::spawn_blocking(move || handle(&app, req, &token));
         }
     });
     // Antigravity reads MCP servers from its global config; keep the entry pointing here.
@@ -334,7 +338,7 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
 
 /// What is ready and what is missing, in the order the user has to fix it.
 fn status(app: &AppHandle) -> Result<Value, String> {
-    let tools = block(tools::detect_tools());
+    let tools = block(tools::detect_tools_cached(false));
     let tools = serde_json::to_value(tools).unwrap();
     let db = app.state::<Db>();
     let c = db.0.lock().unwrap();

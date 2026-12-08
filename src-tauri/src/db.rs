@@ -4,7 +4,12 @@ use std::{path::Path, sync::Mutex};
 pub struct Db(pub Mutex<Connection>);
 
 /// Append-only: each entry runs once, tracked by `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_studio.sql"), include_str!("../migrations/003_chat.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_studio.sql"),
+    include_str!("../migrations/003_chat.sql"),
+    include_str!("../migrations/004_chat_context.sql"),
+];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;

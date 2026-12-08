@@ -19,6 +19,7 @@ export type Channel = {
   }>;
   subscribers: number | null;
   connected: boolean;
+  has_previous_identity: boolean;
   banner: string | null;
   avatar: string | null;
 };
@@ -50,7 +51,7 @@ export const listVideos = () => invoke<Video[]>("list_videos");
 export const fileUrl = (path: string, v?: number | string) => convertFileSrc(path) + (v ? `?v=${v}` : "");
 
 export const input =
-  "w-full min-w-0 rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] text-fg outline-none transition-colors placeholder:text-mute/85 focus:border-ember disabled:opacity-50";
+  "w-full min-w-0 rounded-md border border-line bg-ink px-2.5 py-1.5 text-[13px] text-fg outline-none transition-colors placeholder:text-mute/85 focus:border-fg/60 disabled:opacity-50";
 
 type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "outline"; busy?: boolean };
 

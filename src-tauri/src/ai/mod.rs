@@ -23,7 +23,7 @@ mod tests {
         let c = Provider::Claude.args(None, Some("@low"), &[], false);
         assert!(!c.contains(&"--model".to_string()) && c.windows(2).any(|w| w == ["--effort", "low"]));
         let g = Provider::Antigravity.args(Some("c1"), Some("m1"), &[], false);
-        assert_eq!(&g[4..], ["--conversation", "c1", "--model", "m1"]);
+        assert_eq!(&g[5..], ["--conversation", "c1", "--model", "m1"]);
     }
 
     #[test]
@@ -62,7 +62,7 @@ impl Provider {
         let mcp = crate::mcp::URL.get().filter(|_| agent);
         let (model, effort) = split_model(model);
         let mut a: Vec<String> = match self {
-            Provider::Antigravity => ["--output-format", "stream-json", "--input-format", "stream-json"].map(String::from).to_vec(),
+            Provider::Antigravity => ["--output-format", "stream-json", "--input-format", "stream-json", "--disable-slash-commands"].map(String::from).to_vec(),
             Provider::Claude => ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"].map(String::from).to_vec(),
             // codex always emits JSONL events; `-` = read prompt from stdin.
             Provider::Codex => {
@@ -263,6 +263,7 @@ Só amplie o espaço de tempo (`max_age_days` maior ou `0` para sem limite) ou m
 - Seja crítico com ideias: avalie demanda (outlier_x, views e recência), saturação, RPM típico do nicho, se dá para ilustrar com fotos de stock, \
 risco de política (conteúdo inautêntico, reupload, temas sensíveis) e potencial de série. Diga claramente quando uma ideia é fraca e por quê.\n\
 - Para playlists, verifique as existentes com `list_playlists` antes de duplicar; use `create_playlist` (com título, descrição SEO, privacidade e vídeos opcionais) e `add_to_playlist` para organizar séries no canal.\n\
+- Mantenha o contexto enxuto e rápido: evite ler dezenas de imagens ou áudios pesados no mesmo turno quando não for estritamente necessário (cada arquivo de mídia fica no contexto e desacelera todas as etapas seguintes). Para produzir vídeos, prefira `create_videos` do Hub.\n\
 - Monetização sustentável: conteúdo original, nada de reupload ou cópia, respeito às políticas do YouTube.\n\
 - Ao agendar vários vídeos, espalhe os horários (ex.: 1 por dia por canal, 18h no fuso do público).\n";
 

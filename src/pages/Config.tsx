@@ -29,7 +29,12 @@ type Settings = {
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: () => invoke<Settings>("get_settings") });
 
 export default function Config() {
-  const tools = useQuery({ queryKey: ["tools"], queryFn: () => invoke<ToolStatus[]>("detect_tools") });
+  const qc = useQueryClient();
+  const tools = useQuery({ queryKey: ["tools"], queryFn: () => invoke<ToolStatus[]>("detect_tools", { force: false }) });
+  const refreshTools = useMutation({
+    mutationFn: () => invoke<ToolStatus[]>("detect_tools", { force: true }),
+    onSuccess: (data) => qc.setQueryData(["tools"], data),
+  });
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
@@ -38,7 +43,7 @@ export default function Config() {
           <h1 className="font-display text-[22px] font-semibold tracking-[-0.025em] text-fg">Configuração</h1>
           <p className="mt-1 text-[13px] text-mute">A IA roda pelos CLIs oficiais, logados no seu plano. Nenhuma chave de API de IA.</p>
         </div>
-        <Button onClick={() => tools.refetch()} busy={tools.isFetching}>
+        <Button onClick={() => refreshTools.mutate()} busy={tools.isFetching || refreshTools.isPending}>
           <RefreshCw size={14} /> Verificar
         </Button>
       </header>

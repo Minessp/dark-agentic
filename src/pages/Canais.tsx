@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, ExternalLink, Eye, EyeOff, FolderOpen, Plus, Trash2 } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, EyeOff, FolderOpen, Pencil, Plus, Trash2, Undo2 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button, type Channel, Empty, ErrorNote, fileUrl, fmt, input, listChannels } from "../ui";
 
@@ -90,16 +90,69 @@ export default function Canais() {
 function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
   const qc = useQueryClient();
   const refresh = () => qc.invalidateQueries({ queryKey: ["channels"] });
-  const [niche, setNiche] = useState("");
-  const [lang, setLang] = useState(ch.identity.language ?? "pt-BR");
-  const [stamp, setStamp] = useState(Date.now());
+  const id = ch.identity;
 
-  const identity = useMutation({ mutationFn: () => invoke("generate_identity", { channelId: ch.id, niche, language: lang }), onSuccess: refresh });
+  const [niche, setNiche] = useState("");
+  const [lang, setLang] = useState(id.language ?? "pt-BR");
+  const [stamp, setStamp] = useState(Date.now());
+  const [editingId, setEditingId] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [draftHandle, setDraftHandle] = useState("");
+  const [draftTagline, setDraftTagline] = useState("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [draftKeywords, setDraftKeywords] = useState("");
+
+  function startEditIdentity() {
+    setDraftName(id.name ?? ch.name);
+    setDraftHandle((id.handle ?? ch.handle ?? "").replace(/^@/, ""));
+    setDraftTagline(id.tagline ?? "");
+    setDraftDesc(id.description ?? "");
+    setDraftKeywords((id.keywords ?? []).join(", "));
+    setEditingId(true);
+  }
+
+  const identity = useMutation({
+    mutationFn: () => invoke("generate_identity", { channelId: ch.id, niche, language: lang }),
+    onSuccess: () => {
+      setEditingId(false);
+      void refresh();
+    },
+  });
+  const undoId = useMutation({
+    mutationFn: () => invoke("undo_identity", { channelId: ch.id }),
+    onSuccess: () => {
+      setEditingId(false);
+      void refresh();
+    },
+  });
+  const saveId = useMutation({
+    mutationFn: () =>
+      invoke("save_identity", {
+        channelId: ch.id,
+        identity: {
+          ...id,
+          name: draftName.trim() || ch.name,
+          handle: draftHandle.trim().replace(/^@/, ""),
+          tagline: draftTagline.trim(),
+          description: draftDesc.trim(),
+          keywords: draftKeywords
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean),
+          language: lang.trim() || id.language || "pt-BR",
+        },
+      }),
+    onSuccess: () => {
+      setEditingId(false);
+      void refresh();
+    },
+  });
+
   const kit = useMutation({
     mutationFn: () => invoke("generate_kit", { channelId: ch.id }),
     onSuccess: () => {
       setStamp(Date.now());
-      refresh();
+      void refresh();
     },
   });
   const connect = useMutation({ mutationFn: () => invoke("connect_channel", { channelId: ch.id }), onSuccess: refresh });
@@ -107,11 +160,20 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
   const del = useMutation({
     mutationFn: () => invoke("delete_channel", { id: ch.id }),
     onSuccess: () => {
-      refresh();
+      void refresh();
       onDeleted();
     },
   });
-  const id = ch.identity;
+
+  const copyName = ch.connected ? ch.name : (id.name ?? ch.name);
+  const copyHandle = (ch.connected && ch.handle ? ch.handle : id.handle) ?? "";
+
+  function onGenerateClick() {
+    if (id.description && !confirm("Substituir a identidade atual por uma nova geração da IA? Você poderá desfazer depois.")) {
+      return;
+    }
+    identity.mutate();
+  }
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
@@ -131,7 +193,25 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
         </Button>
       </div>
 
-      <Step n={1} title="Identidade" done={!!id.description}>
+      <Step
+        n={1}
+        title="Identidade"
+        done={!!id.description}
+        actions={
+          <div className="flex items-center gap-1.5">
+            {ch.has_previous_identity && (
+              <Button variant="ghost" className="px-2 py-1 text-[12px]" onClick={() => undoId.mutate()} busy={undoId.isPending}>
+                <Undo2 size={13} /> Desfazer
+              </Button>
+            )}
+            {id.description && !editingId && (
+              <Button variant="ghost" className="px-2 py-1 text-[12px]" onClick={startEditIdentity}>
+                <Pencil size={12} /> Editar
+              </Button>
+            )}
+          </div>
+        }
+      >
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
             className={`${input} flex-1`}
@@ -141,20 +221,62 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
           />
           <div className="flex gap-2">
             <input className={`${input} w-28 sm:w-24`} value={lang} onChange={(e) => setLang(e.target.value)} placeholder="pt-BR" />
-            <Button variant="primary" onClick={() => identity.mutate()} busy={identity.isPending} disabled={!niche.trim()} className="flex-1 sm:flex-none">
+            <Button variant="primary" onClick={onGenerateClick} busy={identity.isPending} disabled={!niche.trim()} className="flex-1 sm:flex-none">
               {id.description ? "Gerar de novo" : "Gerar com IA"}
             </Button>
           </div>
         </div>
-        <ErrorNote error={identity.error} />
-        {id.description && (
-          <div className="grid gap-2.5 text-[13px]">
-            <Field label="Nome" value={id.name ?? ch.name} />
-            <Field label="@handle" value={id.handle ?? ""} />
-            <Field label="Tagline" value={id.tagline ?? ""} />
-            <Field label="Descrição" value={id.description} long />
-            <Field label="Palavras-chave" value={(id.keywords ?? []).join(", ")} />
-          </div>
+        <ErrorNote error={identity.error ?? undoId.error ?? saveId.error} />
+
+        {editingId ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveId.mutate();
+            }}
+            className="flex min-w-0 flex-col gap-2.5 rounded-md border border-line bg-ink/50 p-3"
+          >
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-[12px] text-mute">
+                Nome
+                <input className={input} value={draftName} onChange={(e) => setDraftName(e.target.value)} />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-mute">
+                @handle (sem @)
+                <input className={input} value={draftHandle} onChange={(e) => setDraftHandle(e.target.value)} placeholder="alemdovisivel" />
+              </label>
+            </div>
+            <label className="flex flex-col gap-1 text-[12px] text-mute">
+              Tagline
+              <input className={input} value={draftTagline} onChange={(e) => setDraftTagline(e.target.value)} />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-mute">
+              Descrição
+              <textarea rows={4} className={`${input} resize-y`} value={draftDesc} onChange={(e) => setDraftDesc(e.target.value)} />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-mute">
+              Palavras-chave (separadas por vírgula)
+              <textarea rows={2} className={`${input} resize-y`} value={draftKeywords} onChange={(e) => setDraftKeywords(e.target.value)} />
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="primary" busy={saveId.isPending}>
+                Salvar alterações
+              </Button>
+              <Button type="button" variant="ghost" onClick={() => setEditingId(false)}>
+                Cancelar
+              </Button>
+            </div>
+          </form>
+        ) : (
+          id.description && (
+            <div className="flex min-w-0 flex-col gap-2.5 text-[13px]">
+              <Field label="Nome" value={id.name ?? ch.name} />
+              <Field label="@handle" value={id.handle ?? ""} />
+              <Field label="Tagline" value={id.tagline ?? ""} />
+              <Field label="Descrição" value={id.description} long />
+              <Field label="Palavras-chave" value={(id.keywords ?? []).join(", ")} long />
+            </div>
+          )
         )}
       </Step>
 
@@ -182,8 +304,8 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
           <Button onClick={() => openUrl("https://www.youtube.com/channel_switcher")}>
             Abrir YouTube <ExternalLink size={12} />
           </Button>
-          <CopyBtn text={id.name ?? ch.name} label="Copiar nome" />
-          {id.handle && <CopyBtn text={id.handle} label="Copiar handle" />}
+          <CopyBtn text={copyName} label="Copiar nome" />
+          {copyHandle && <CopyBtn text={copyHandle} label="Copiar handle" />}
         </div>
       </Step>
 
@@ -226,10 +348,10 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
   );
 }
 
-function Step({ n, title, done, children }: { n: number; title: string; done: boolean; children: ReactNode }) {
+function Step({ n, title, done, actions, children }: { n: number; title: string; done: boolean; actions?: ReactNode; children: ReactNode }) {
   return (
-    <section className="relative mb-3 rounded-lg border border-line bg-panel p-4">
-      <div className="mb-3 flex items-center gap-2.5">
+    <section className="relative mb-3 min-w-0 overflow-hidden rounded-lg border border-line bg-panel p-4">
+      <div className="mb-3 flex flex-wrap items-center gap-2.5">
         <span
           className={`grid size-5 shrink-0 place-items-center rounded-full font-mono text-[11px] font-semibold ${
             done ? "bg-success/15 text-success" : "bg-raised text-mute"
@@ -237,19 +359,22 @@ function Step({ n, title, done, children }: { n: number; title: string; done: bo
         >
           {done ? <Check size={12} strokeWidth={3} /> : n}
         </span>
-        <h3 className="text-[14.5px] font-semibold text-fg">{title}</h3>
+        <h3 className="min-w-0 flex-1 text-[14.5px] font-semibold text-fg">{title}</h3>
+        {actions}
       </div>
-      <div className="flex flex-col gap-3 sm:pl-7">{children}</div>
+      <div className="flex min-w-0 flex-col gap-3 sm:pl-7">{children}</div>
     </section>
   );
 }
 
 function Field({ label, value, long }: { label: string; value: string; long?: boolean }) {
   return (
-    <div className="group flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-3">
+    <div className="group flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-3">
       <span className="text-[12px] text-mute sm:w-28 sm:shrink-0 sm:text-[13px]">{label}</span>
       <div className="flex min-w-0 flex-1 items-start gap-2">
-        <span className={`min-w-0 flex-1 select-text text-fg/95 ${long ? "whitespace-pre-wrap" : "truncate"}`}>{value}</span>
+        <span className={`min-w-0 flex-1 break-words select-text text-fg/95 ${long ? "whitespace-pre-wrap leading-relaxed" : "truncate"}`}>
+          {value}
+        </span>
         <button
           onClick={() => navigator.clipboard.writeText(value)}
           className="shrink-0 text-mute opacity-70 transition-opacity hover:text-fg sm:opacity-0 sm:group-hover:opacity-100"

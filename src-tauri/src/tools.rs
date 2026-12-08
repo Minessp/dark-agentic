@@ -1,9 +1,14 @@
 //! Detects the external programs the Hub drives: subscription AI CLIs and media sidecars.
 use serde::Serialize;
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::process::Command;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ToolStatus {
     id: &'static str,
     label: &'static str,
@@ -134,7 +139,23 @@ async fn check(spec: &Spec) -> ToolStatus {
     }
 }
 
+static DETECT_CACHE: LazyLock<Mutex<Option<(Instant, Vec<ToolStatus>)>>> = LazyLock::new(Default::default);
+const DETECT_TTL: Duration = Duration::from_secs(120);
+
+pub async fn detect_tools_cached(force: bool) -> Vec<ToolStatus> {
+    if !force {
+        if let Some((at, list)) = DETECT_CACHE.lock().unwrap().as_ref() {
+            if at.elapsed() < DETECT_TTL {
+                return list.clone();
+            }
+        }
+    }
+    let list = futures::future::join_all(SPECS.iter().map(check)).await;
+    *DETECT_CACHE.lock().unwrap() = Some((Instant::now(), list.clone()));
+    list
+}
+
 #[tauri::command]
-pub async fn detect_tools() -> Vec<ToolStatus> {
-    futures::future::join_all(SPECS.iter().map(check)).await
+pub async fn detect_tools(force: Option<bool>) -> Vec<ToolStatus> {
+    detect_tools_cached(force.unwrap_or(false)).await
 }

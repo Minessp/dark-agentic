@@ -45,6 +45,8 @@ pub struct ChatRow {
     model: Option<String>,
     updated_at: String,
     running: bool,
+    context_tokens: i64,
+    has_session: bool,
 }
 
 #[derive(Serialize)]
@@ -285,14 +287,57 @@ pub fn mcp_tool_finish(app: &AppHandle, name: &str, ok: bool) {
 #[tauri::command]
 pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
     let c = db.0.lock().unwrap();
-    let mut st = c.prepare("SELECT id, title, provider, model, updated_at FROM chats ORDER BY updated_at DESC, id DESC").map_err(err)?;
+    let mut st = c
+        .prepare("SELECT id, title, provider, model, updated_at, context_tokens, session IS NOT NULL FROM chats ORDER BY updated_at DESC, id DESC")
+        .map_err(err)?;
     let rows = st
         .query_map([], |r| {
             let id: i64 = r.get(0)?;
-            Ok(ChatRow { id, title: r.get(1)?, provider: r.get(2)?, model: r.get(3)?, updated_at: r.get(4)?, running: is_running(id) })
+            Ok(ChatRow {
+                id,
+                title: r.get(1)?,
+                provider: r.get(2)?,
+                model: r.get(3)?,
+                updated_at: r.get(4)?,
+                running: is_running(id),
+                context_tokens: r.get(5)?,
+                has_session: r.get(6)?,
+            })
         })
         .map_err(err)?;
     rows.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Resets the CLI session so the next turn starts with a fresh lightweight context seeded only from
+/// the recent text transcript (dropping accumulated media blobs and stale tool outputs).
+#[tauri::command]
+pub fn chat_compact(app: AppHandle, id: i64) -> Result<(), String> {
+    if is_running(id) {
+        return Err("Pare a resposta atual antes de compactar a conversa".into());
+    }
+    let (provider, session): (String, Option<String>) = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        let row = c
+            .query_row("SELECT provider, session FROM chats WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?;
+        c.execute("UPDATE chats SET session = NULL, context_tokens = 0 WHERE id = ?1", [id]).map_err(err)?;
+        row
+    };
+    if provider == "antigravity" {
+        if let Some(sid) = session.filter(|s| !s.is_empty()) {
+            std::thread::spawn(move || {
+                if let Some(agy) = crate::tools::resolve("antigravity") {
+                    let mut cmd = std::process::Command::new(agy);
+                    #[cfg(windows)]
+                    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+                    let _ = cmd.args(["conversations", "compact", "--yes", &sid]).output();
+                }
+            });
+        }
+    }
+    changed(&app, id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -311,7 +356,7 @@ pub fn chat_set_model(db: State<Db>, id: i64, provider: Provider, model: Option<
     }
     let c = db.0.lock().unwrap();
     c.execute(
-        "UPDATE chats SET session = CASE WHEN provider = ?2 THEN session END, provider = ?2, model = ?3 WHERE id = ?1",
+        "UPDATE chats SET session = CASE WHEN provider = ?2 THEN session END, context_tokens = CASE WHEN provider = ?2 THEN context_tokens ELSE 0 END, provider = ?2, model = ?3 WHERE id = ?1",
         params![id, provider.tool_id(), model.filter(|m| !m.is_empty())],
     )
     .map_err(err)?;
@@ -694,12 +739,20 @@ async fn run_turn(app: &AppHandle, id: i64, t: Turn) {
                     }
                     forward = false;
                 }
+                Event::Usage(_) => {
+                    forward = false;
+                }
                 _ => {}
             }
         }
         if let Event::Session(sid) = ev {
             let db = app.state::<Db>();
             let _ = db.0.lock().unwrap().execute("UPDATE chats SET session = ?2 WHERE id = ?1", params![id, sid]);
+        }
+        if let Event::Usage(tokens) = ev {
+            let db = app.state::<Db>();
+            let _ = db.0.lock().unwrap().execute("UPDATE chats SET context_tokens = ?2 WHERE id = ?1", params![id, *tokens as i64]);
+            changed(app, id);
         }
         if let Some((steps, status, last_log)) = activity_snapshot {
             emit_activity(app, id, t.ai_id, &steps, &status, ts, last_log.as_deref());

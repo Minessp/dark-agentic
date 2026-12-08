@@ -13,6 +13,7 @@ import {
   ListPlus,
   Loader2,
   MessageSquare,
+  Minimize2,
   Paperclip,
   Plus,
   Square,
@@ -23,7 +24,16 @@ import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactN
 import { ModelPicker, PROVIDER_LABEL, type Provider } from "../ModelPicker";
 import { fileUrl } from "../ui";
 
-type ChatRow = { id: number; title: string; provider: Provider; model: string | null; updated_at: string; running: boolean };
+type ChatRow = {
+  id: number;
+  title: string;
+  provider: Provider;
+  model: string | null;
+  updated_at: string;
+  running: boolean;
+  context_tokens: number;
+  has_session: boolean;
+};
 type ActivityStep = { key: string; label: string; detail?: string | null; state: "running" | "done" | "error" };
 type Msg = {
   id: number;
@@ -71,6 +81,11 @@ function fileToDataUrl(file: Blob): Promise<string> {
   });
 }
 
+function formatTokens(n: number): string {
+  if (n >= 1000) return `${Math.round(n / 1000)}k tokens`;
+  return `${n} tokens`;
+}
+
 function formatElapsed(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
@@ -101,6 +116,7 @@ export default function Chat() {
   const [files, setFiles] = useState<string[]>([]);
   const [pasteError, setPasteError] = useState<string | null>(null);
   const [pasting, setPasting] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
 
@@ -278,7 +294,16 @@ export default function Chat() {
       id = await invoke<number>("chat_create", { provider: p, model: m || null });
       const createdId = id;
       qc.setQueryData<ChatRow[]>(["chats"], (old) => [
-        { id: createdId, title: text.slice(0, 60), provider: p, model: m || null, updated_at: new Date().toISOString(), running: true },
+        {
+          id: createdId,
+          title: text.slice(0, 60),
+          provider: p,
+          model: m || null,
+          updated_at: new Date().toISOString(),
+          running: true,
+          context_tokens: 0,
+          has_session: false,
+        },
         ...(old ?? []),
       ]);
       setCurrent(createdId);
@@ -298,7 +323,19 @@ export default function Chat() {
     }
   }
 
+  async function compact() {
+    if (!chat || running) return;
+    setCompacting(true);
+    try {
+      await invoke("chat_compact", { id: chat.id });
+      void qc.refetchQueries({ queryKey: ["chats"] }, { cancelRefetch: true });
+    } finally {
+      setCompacting(false);
+    }
+  }
+
   const [provider, model] = chat ? [chat.provider, chat.model ?? ""] : (draft.split("|") as [Provider, string]);
+  const heavyContext = (chat?.context_tokens ?? 0) >= 100_000;
   const list = msgs.data ?? [];
   const lastAi = [...list].reverse().find((m) => m.role === "ai");
 
@@ -399,6 +436,33 @@ export default function Chat() {
             }}
           />
           {running && <span className="text-[11px] text-mute">Pare a resposta para trocar o modelo</span>}
+          {chat && (chat.has_session || chat.context_tokens > 0) && (
+            <div className="ml-auto flex items-center gap-2">
+              {chat.context_tokens > 0 && (
+                <span
+                  title="Tamanho atual do contexto enviado ao modelo nesta conversa"
+                  className={`font-mono text-[11px] tabular-nums ${heavyContext ? "text-ember" : "text-mute"}`}
+                >
+                  {formatTokens(chat.context_tokens)}
+                  {heavyContext ? " · contexto cheio" : ""}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={running || compacting}
+                onClick={() => void compact()}
+                title="Compactar contexto: inicia nova sessão leve mantendo o histórico recente de texto (remove anexos pesados antigos e acelera as respostas)"
+                className={`ui-press inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] disabled:opacity-40 ${
+                  heavyContext
+                    ? "border-ember/60 bg-ember/15 font-medium text-fg hover:bg-ember/25"
+                    : "border-line text-mute hover:bg-raised hover:text-fg"
+                }`}
+              >
+                {compacting ? <Loader2 size={12} className="animate-spin" /> : <Minimize2 size={12} />}
+                Compactar
+              </button>
+            </div>
+          )}
         </header>
 
         <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">

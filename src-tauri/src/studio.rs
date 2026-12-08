@@ -35,6 +35,42 @@ fn identity_of(app: &AppHandle, id: i64) -> Result<(String, Value, bool), String
     Ok((name, serde_json::from_str(&identity).unwrap_or(Value::Null), yt.is_some()))
 }
 
+fn prev_identity_key(channel_id: i64) -> String {
+    format!("channel_prev_identity:{channel_id}")
+}
+
+fn save_previous_snapshot(c: &rusqlite::Connection, channel_id: i64) -> Result<(), String> {
+    let (name, identity): (String, String) = c
+        .query_row("SELECT name, identity FROM channels WHERE id = ?1", [channel_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    let parsed: Value = serde_json::from_str(&identity).unwrap_or(Value::Null);
+    if parsed.get("description").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+        let snap = serde_json::json!({ "name": name, "identity": parsed }).to_string();
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![prev_identity_key(channel_id), snap],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn apply_identity_update(c: &rusqlite::Connection, channel_id: i64, new_identity: &Value, new_name: Option<&str>, connected: bool) -> Result<(), String> {
+    let json = serde_json::to_string(new_identity).map_err(|e| e.to_string())?;
+    // A connected channel keeps its real YouTube name.
+    if connected {
+        c.execute("UPDATE channels SET identity = ?1 WHERE id = ?2", rusqlite::params![json, channel_id])
+            .map_err(|e| e.to_string())?;
+    } else if let Some(n) = new_name.map(str::trim).filter(|s| !s.is_empty()) {
+        c.execute("UPDATE channels SET identity = ?1, name = ?2 WHERE id = ?3", rusqlite::params![json, n, channel_id])
+            .map_err(|e| e.to_string())?;
+    } else {
+        c.execute("UPDATE channels SET identity = ?1 WHERE id = ?2", rusqlite::params![json, channel_id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn generate_identity(app: AppHandle, channel_id: i64, niche: String, language: String) -> Result<(), String> {
     let (provider, model) = ai::choice(&app);
@@ -52,10 +88,50 @@ Formato JSON: {{\"name\":\"\",\"handle\":\"\",\"description\":\"\",\"keywords\":
     let (_, _, connected) = identity_of(&app, channel_id)?;
     let db = app.state::<Db>();
     let c = db.0.lock().unwrap();
-    let json = serde_json::to_string(&id).unwrap();
-    // A connected channel keeps its real YouTube name.
-    let sql = if connected { "UPDATE channels SET identity = ?1 WHERE id = ?3" } else { "UPDATE channels SET identity = ?1, name = ?2 WHERE id = ?3" };
-    c.execute(sql, rusqlite::params![json, id.name, channel_id]).map_err(|e| e.to_string())?;
+    save_previous_snapshot(&c, channel_id)?;
+    let val = serde_json::to_value(&id).map_err(|e| e.to_string())?;
+    apply_identity_update(&c, channel_id, &val, Some(&id.name), connected)?;
+    Ok(())
+}
+
+/// Restores the previous identity snapshot (swapping current <-> previous so the user can also redo).
+#[tauri::command]
+pub fn undo_identity(db: State<Db>, channel_id: i64) -> Result<(), String> {
+    let c = db.0.lock().unwrap();
+    undo_identity_inner(&c, channel_id)
+}
+
+fn undo_identity_inner(c: &rusqlite::Connection, channel_id: i64) -> Result<(), String> {
+    let key = prev_identity_key(channel_id);
+    let raw = secrets::setting(c, &key).ok_or("Nenhuma versão anterior da identidade para desfazer")?;
+    let prev: Value = serde_json::from_str(&raw).map_err(|_| "Snapshot anterior inválido")?;
+    let prev_identity = prev.get("identity").cloned().ok_or("Snapshot anterior incompleto")?;
+    let prev_name = prev.get("name").and_then(Value::as_str).map(str::to_owned);
+    let connected: bool = c
+        .query_row("SELECT youtube_channel_id IS NOT NULL FROM channels WHERE id = ?1", [channel_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    save_previous_snapshot(c, channel_id)?;
+    apply_identity_update(c, channel_id, &prev_identity, prev_name.as_deref(), connected)?;
+    Ok(())
+}
+
+/// Saves manual edits to a channel's identity (keeping a snapshot of the prior identity for undo).
+#[tauri::command]
+pub fn save_identity(db: State<Db>, channel_id: i64, identity: Value) -> Result<(), String> {
+    let c = db.0.lock().unwrap();
+    save_identity_inner(&c, channel_id, identity)
+}
+
+fn save_identity_inner(c: &rusqlite::Connection, channel_id: i64, identity: Value) -> Result<(), String> {
+    if !identity.is_object() {
+        return Err("Identidade inválida".into());
+    }
+    let connected: bool = c
+        .query_row("SELECT youtube_channel_id IS NOT NULL FROM channels WHERE id = ?1", [channel_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    save_previous_snapshot(c, channel_id)?;
+    let new_name = identity.get("name").and_then(Value::as_str);
+    apply_identity_update(c, channel_id, &identity, new_name, connected)?;
     Ok(())
 }
 
@@ -103,4 +179,33 @@ pub fn get_vault(db: State<Db>, channel_id: i64) -> Result<String, String> {
 pub fn save_vault(db: State<Db>, channel_id: i64, data: String) -> Result<(), String> {
     serde_json::from_str::<Value>(&data).map_err(|e| format!("cofre inválido: {e}"))?;
     secrets::set(&db.0.lock().unwrap(), &format!("vault:{channel_id}"), &data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_save_and_undo_roundtrip() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute("INSERT INTO channels (id, name, identity) VALUES (1, 'Além do Visível', ?1)", [
+            r#"{"name":"Além do Visível","handle":"alemdovisivel","description":"Desc A","keywords":["ciência"]}"#,
+        ])
+        .unwrap();
+
+        save_identity_inner(
+            &c,
+            1,
+            serde_json::json!({"name":"Escala Infinita","handle":"escalainfinita","description":"Desc B","keywords":["universo"]}),
+        )
+        .unwrap();
+        let after_save: (String, String) = c.query_row("SELECT name, identity FROM channels WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(after_save.0, "Escala Infinita");
+        assert!(after_save.1.contains("escalainfinita"));
+
+        undo_identity_inner(&c, 1).unwrap();
+        let after_undo: (String, String) = c.query_row("SELECT name, identity FROM channels WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(after_undo.0, "Além do Visível");
+        assert!(after_undo.1.contains("alemdovisivel"));
+    }
 }
