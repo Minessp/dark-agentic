@@ -37,6 +37,8 @@ sha2 = "0.11.3"
 url = "2.5.9"
 rand = "0.10.4"
 tokio-util = { version = "0.7.20", features = ["io"] }
+tiny_http = "0.12.0"
+tauri-plugin-dialog = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

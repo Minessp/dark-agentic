@@ -3,6 +3,7 @@ mod db;
 mod google;
 mod ideas;
 mod library;
+mod mcp;
 mod media;
 mod pipeline;
 mod publish;
@@ -22,6 +23,7 @@ pub fn data_dir(app: &tauri::AppHandle) -> PathBuf {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -29,6 +31,9 @@ pub fn run() {
             app.manage(db::Db(std::sync::Mutex::new(conn)));
             ai::init_workdir();
             pipeline::resume_unfinished(app.handle());
+            if let Err(e) = mcp::start(app.handle()) {
+                eprintln!("MCP server off: {e}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -1,25 +1,34 @@
+import { listen } from "@tauri-apps/api/event";
+import { useQueryClient } from "@tanstack/react-query";
+import { BarChart3, Clapperboard, Layers, MessageSquare, Radar, Send, Settings, Tv, type LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
-import { BarChart3, Clapperboard, Layers, MessageSquare, Radar, Send, Settings, type LucideIcon } from "lucide-react";
+import Canais from "./pages/Canais";
 import Chat from "./pages/Chat";
 import Config from "./pages/Config";
+import Fila from "./pages/Fila";
+import Ideias from "./pages/Ideias";
 import Moldes from "./pages/Moldes";
+import Painel from "./pages/Painel";
+import Producao from "./pages/Producao";
 
-type Page = { id: string; label: string; icon: LucideIcon; phase?: string };
+type Page = { id: string; label: string; icon: LucideIcon };
 
 const PAGES: Page[] = [
-  { id: "ideias", label: "Ideias", icon: Radar, phase: "F2" },
+  { id: "canais", label: "Canais", icon: Tv },
+  { id: "ideias", label: "Ideias", icon: Radar },
   { id: "moldes", label: "Moldes", icon: Layers },
-  { id: "producao", label: "Produção", icon: Clapperboard, phase: "F3" },
-  { id: "fila", label: "Fila", icon: Send, phase: "F4" },
-  { id: "painel", label: "Painel", icon: BarChart3, phase: "F5" },
+  { id: "producao", label: "Produção", icon: Clapperboard },
+  { id: "fila", label: "Fila", icon: Send },
+  { id: "painel", label: "Painel", icon: BarChart3 },
   { id: "chat", label: "Chat IA", icon: MessageSquare },
   { id: "config", label: "Config", icon: Settings },
 ];
 
 export default function App() {
-  const [page, setPage] = useState("config");
+  const qc = useQueryClient();
+  const [page, setPage] = useState("canais");
 
-  // Ctrl+1..7 jumps between sections.
+  // Ctrl+1..8 jumps between sections.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const n = Number(e.key);
@@ -32,7 +41,11 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const current = PAGES.find((p) => p.id === page)!;
+  // The backend announces every video status/progress change.
+  useEffect(() => {
+    const un = listen("videos", () => qc.invalidateQueries({ queryKey: ["videos"] }));
+    return () => void un.then((f) => f());
+  }, [qc]);
 
   return (
     <div className="flex h-full">
@@ -55,17 +68,14 @@ export default function App() {
         ))}
       </nav>
       <main className="min-w-0 flex-1 overflow-y-auto">
-        {page === "config" ? (
-          <Config />
-        ) : page === "chat" ? (
-          <Chat />
-        ) : page === "moldes" ? (
-          <Moldes />
-        ) : (
-          <div className="grid h-full place-items-center text-sm text-mute">
-            {current.label}: chega na fase {current.phase}.
-          </div>
-        )}
+        {page === "canais" && <Canais />}
+        {page === "ideias" && <Ideias onProduced={() => setPage("producao")} />}
+        {page === "moldes" && <Moldes />}
+        {page === "producao" && <Producao />}
+        {page === "fila" && <Fila />}
+        {page === "painel" && <Painel />}
+        {page === "chat" && <Chat />}
+        {page === "config" && <Config />}
       </main>
     </div>
   );

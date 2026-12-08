@@ -411,3 +411,20 @@ pub fn resume_unfinished(app: &AppHandle) {
         enqueue(app, id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "uses the Antigravity plan quota"]
+    async fn antigravity_writes_a_valid_short_script() {
+        let mold = library::Mold { name: "t".into(), niche: "curiosidades do espaço".into(), language: "pt-BR".into(), format: "short".into(), ..Default::default() };
+        let job = Job { id: 0, short: true, mold, topic: "Por que Vênus gira ao contrário".into(), dir: std::env::temp_dir() };
+        let s: Script = ai::run_json(ai::Provider::Antigravity, None, &script_prompt(&job), Duration::from_secs(600)).await.unwrap();
+        let words: usize = s.scenes.iter().map(|x| x.narration.split_whitespace().count()).sum();
+        println!("{} | {} cenas | {words} palavras | thumb: {}", s.title, s.scenes.len(), s.thumb_text);
+        assert!((3..=12).contains(&s.scenes.len()));
+        assert!((60..=250).contains(&words));
+    }
+}

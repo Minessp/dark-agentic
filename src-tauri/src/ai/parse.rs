@@ -62,7 +62,12 @@ pub fn antigravity(line: &str) -> Vec<Event> {
             match st["step_type"].as_str() {
                 Some("agent_response") => s(&st["text_delta"]).map(Event::Delta).into_iter().collect(),
                 Some("user_input" | "system_message") | None => vec![],
-                Some(other) if st["state"] == "DONE" => vec![Event::Tool(other.to_owned())],
+                Some(other) if st["state"] == "DONE" => {
+                    let p = &st["tool_info"]["parameters"];
+                    let name = s(&p["ToolName"]).or_else(|| s(&st["tool_name"])).unwrap_or_else(|| other.to_owned());
+                    let target = s(&p["Path"]).map(|x| format!(" {x}")).unwrap_or_default();
+                    vec![Event::Tool(name + &target)]
+                }
                 _ => vec![],
             }
         }
@@ -123,6 +128,8 @@ mod tests {
         assert_eq!(antigravity(r#"{"event":"init","conversation_id":"c1","init":{}}"#), vec![Event::Session("c1".into())]);
         let d = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"ok"}}"#;
         assert_eq!(antigravity(d), vec![Event::Delta("ok".into())]);
+        let t = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"parameters":{"ServerName":"darkhub","ToolName":"hub_status"}}}}"#;
+        assert_eq!(antigravity(t), vec![Event::Tool("hub_status".into())]);
         let u = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input"}}"#;
         assert!(antigravity(u).is_empty());
         let ok = r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok\n"}}"#;
