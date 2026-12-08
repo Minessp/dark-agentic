@@ -18,7 +18,7 @@ export type ToolStatus = {
 
 type Settings = {
   google_client_id: string;
-  default_llm: "antigravity" | "claude" | "codex";
+  default_llm: Provider;
   default_model: string;
   has_google_client_secret: boolean;
   has_pexels_key: boolean;
@@ -44,7 +44,7 @@ export default function Config() {
         </Button>
       </header>
       <Section title="IA por assinatura" tools={tools.data?.filter((t) => t.kind === "ai")} loading={!tools.data} />
-      <AiDefault ready={(tools.data ?? []).filter((t) => t.kind === "ai" && t.path && t.logged_in).map((t) => t.id)} />
+      <AiDefault />
       <Section title="Mídia" tools={tools.data?.filter((t) => t.kind === "media")} loading={!tools.data} />
       <Keys />
       <GoogleGuide />
@@ -52,46 +52,79 @@ export default function Config() {
   );
 }
 
-function AiDefault({ ready }: { ready: string[] }) {
+export type Provider = "antigravity" | "claude" | "codex";
+export const PROVIDER_LABEL: Record<Provider, string> = { antigravity: "Antigravity", claude: "Claude Code", codex: "ChatGPT (Codex)" };
+const CLAUDE_MODELS: [string, string][] = [["opus", "Claude Opus"], ["sonnet", "Claude Sonnet"], ["haiku", "Claude Haiku"]];
+
+/** Every model of every logged-in plan in one list, grouped by service. */
+export function ModelPicker({ provider, model, onChange, disabled, label }: {
+  provider: Provider;
+  model: string;
+  onChange: (provider: Provider, model: string) => void;
+  disabled?: boolean;
+  label: string;
+}) {
+  const tools = useQuery({ queryKey: ["tools"], queryFn: () => invoke<ToolStatus[]>("detect_tools") });
+  const ready = (tools.data ?? []).filter((t) => t.kind === "ai" && t.path && t.logged_in).map((t) => t.id);
+  const agy = useModels("antigravity");
+  const groups: [Provider, [string, string][]][] = [
+    ["antigravity", agy.data ?? []],
+    ["claude", CLAUDE_MODELS],
+    ["codex", []],
+  ];
+  return (
+    <select
+      aria-label={label}
+      disabled={disabled}
+      value={`${provider}|${model}`}
+      onChange={(e) => {
+        const [p, m] = e.target.value.split("|");
+        onChange(p as Provider, m);
+      }}
+      className="max-w-72 rounded-md border border-line bg-ink px-2 py-1 text-[12px] text-white/90 outline-none disabled:opacity-50"
+    >
+      {groups.map(([p, list]) => {
+        const off = !ready.includes(p);
+        return (
+          <optgroup key={p} label={`${PROVIDER_LABEL[p]}${off ? " (sem login)" : ""}`}>
+            <option value={`${p}|`} disabled={off}>{PROVIDER_LABEL[p]}: modelo padrão</option>
+            {list.map(([id, l]) => <option key={id} value={`${p}|${id}`} disabled={off}>{l}</option>)}
+          </optgroup>
+        );
+      })}
+    </select>
+  );
+}
+
+function AiDefault() {
   const qc = useQueryClient();
   const settings = useSettings();
-  const provider = settings.data?.default_llm ?? "antigravity";
-  const models = useModels(provider);
   const save = useMutation({
-    mutationFn: ({ key, value }: { key: string; value: string }) => invoke("save_setting", { key, value }),
+    mutationFn: async ([provider, model]: [Provider, string]) => {
+      await invoke("save_setting", { key: "default_llm", value: provider });
+      await invoke("save_setting", { key: "default_model", value: model });
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
   });
 
   return (
     <section className="mb-8">
-      <h2 className="mb-2 text-[12px] font-medium text-mute">IA usada na produção (roteiros, identidade de canal)</h2>
-      <div className="grid grid-cols-2 gap-3 rounded-lg border border-line bg-panel p-4">
-        <label className="flex flex-col gap-1.5 text-[12px] text-mute">
-          Provedor
-          <select
-            className={input}
-            value={provider}
-            onChange={(e) => {
-              save.mutate({ key: "default_llm", value: e.target.value });
-              save.mutate({ key: "default_model", value: "" });
-            }}
-          >
-            <option value="antigravity">Antigravity (Gemini, Claude, GPT){ready.includes("antigravity") ? "" : ": sem login"}</option>
-            <option value="claude">Claude Code{ready.includes("claude") ? "" : ": sem login"}</option>
-            <option value="codex">Codex / ChatGPT{ready.includes("codex") ? "" : ": sem login"}</option>
-          </select>
-        </label>
-        <label className="flex flex-col gap-1.5 text-[12px] text-mute">
-          Modelo
-          {models.data?.length ? (
-            <select className={input} value={settings.data?.default_model ?? ""} onChange={(e) => save.mutate({ key: "default_model", value: e.target.value })}>
-              <option value="">Padrão do CLI</option>
-              {models.data.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </select>
-          ) : (
-            <input className={input} placeholder="Padrão do CLI" defaultValue={settings.data?.default_model} onBlur={(e) => save.mutate({ key: "default_model", value: e.target.value })} />
-          )}
-        </label>
+      <h2 className="mb-2 text-[12px] font-medium text-mute">Modelos de IA</h2>
+      <div className="grid grid-cols-2 gap-4 rounded-lg border border-line bg-panel p-4 text-[12px]">
+        <div className="flex flex-col gap-1.5">
+          <span className="font-medium text-white">Produção (executor)</span>
+          <span className="text-mute">Escreve roteiros, títulos, descrições e a identidade dos canais quando um vídeo é produzido. Roda sozinho, em segundo plano.</span>
+          <ModelPicker
+            label="Modelo da produção"
+            provider={settings.data?.default_llm ?? "antigravity"}
+            model={settings.data?.default_model ?? ""}
+            onChange={(p, m) => save.mutate([p, m])}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <span className="font-medium text-white">Chat IA (orquestrador)</span>
+          <span className="text-mute">Conversa com você, avalia ideias e opera o Hub (cria moldes, manda produzir, agenda). Cada conversa escolhe o próprio modelo, no topo da tela do Chat.</span>
+        </div>
       </div>
     </section>
   );

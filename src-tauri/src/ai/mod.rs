@@ -1,6 +1,6 @@
 //! Subscription AI through official CLIs. The prompt always goes through stdin:
 //! npm `.cmd` shims cap the command line at ~8k chars.
-mod parse;
+pub mod parse;
 
 use crate::tools;
 use parse::Event;
@@ -114,6 +114,21 @@ pub fn workdir() -> PathBuf {
     dir
 }
 
+/// Kills the CLI and its children when a run is dropped midway (stop button, timeout).
+/// `kill_on_drop` alone would only kill the npm `.cmd` shim and leave node running.
+struct KillTree(Option<u32>);
+
+impl Drop for KillTree {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let mut cmd = std::process::Command::new("taskkill");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            let _ = cmd.args(["/T", "/F", "/PID", &pid.to_string()]).output();
+        }
+    }
+}
+
 /// Runs one prompt and calls `on_event` per parsed event. Returns the full text and session id.
 pub async fn run(
     p: Provider,
@@ -132,6 +147,7 @@ pub async fn run(
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("falha ao iniciar {}: {e}", p.tool_id()))?;
+    let mut tree = KillTree(child.id());
 
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(p.stdin(prompt).as_bytes()).await.map_err(|e| e.to_string())?;
@@ -156,6 +172,7 @@ pub async fn run(
     tokio::time::timeout(timeout, read).await.map_err(|_| format!("{} excedeu {}s", p.tool_id(), timeout.as_secs()))?;
 
     let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    tree.0 = None; // exited normally; its pid may be reused from here on
     if let Some(e) = error {
         return Err(e);
     }
@@ -202,32 +219,6 @@ pub fn init_workdir() {
     for f in ["GEMINI.md", "CLAUDE.md", "AGENTS.md"] {
         let _ = std::fs::write(dir.join(f), AGENT_BRIEF);
     }
-}
-
-/// Sends one chat turn; streams events to the frontend as `chat` and returns the session id.
-#[tauri::command]
-pub async fn chat_send(
-    app: tauri::AppHandle,
-    provider: Provider,
-    model: Option<String>,
-    message: String,
-    session: Option<String>,
-    files: Vec<String>,
-) -> Result<Option<String>, String> {
-    use tauri::Emitter;
-    let mut prompt = message;
-    if !files.is_empty() {
-        let list: Vec<String> = files.iter().map(|f| format!("- {f}")).collect();
-        prompt = format!("{prompt}\n\nArquivos anexados (leia-os com sua ferramenta de leitura de arquivos):\n{}", list.join("\n"));
-    }
-    let mut dirs: Vec<String> = files.iter().filter_map(|f| std::path::Path::new(f).parent().map(|d| d.display().to_string())).collect();
-    dirs.sort();
-    dirs.dedup();
-    let (_, sid) = run(provider, model.as_deref(), &prompt, session.as_deref(), &dirs, true, Duration::from_secs(1800), |ev| {
-        let _ = app.emit("chat", ev);
-    })
-    .await?;
-    Ok(sid)
 }
 
 /// Models the Antigravity plan offers, as (id, label). Empty for other providers.

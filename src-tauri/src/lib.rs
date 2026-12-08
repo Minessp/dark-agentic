@@ -1,4 +1,5 @@
 mod ai;
+mod chat;
 mod db;
 mod google;
 mod ideas;
@@ -38,7 +39,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tools::detect_tools,
-            ai::chat_send,
+            chat::chat_list,
+            chat::chat_create,
+            chat::chat_set_model,
+            chat::chat_delete,
+            chat::chat_messages,
+            chat::chat_send,
+            chat::chat_unqueue,
+            chat::chat_stop,
             ai::list_models,
             secrets::get_settings,
             secrets::save_setting,

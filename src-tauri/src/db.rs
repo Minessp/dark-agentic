@@ -4,7 +4,7 @@ use std::{path::Path, sync::Mutex};
 pub struct Db(pub Mutex<Connection>);
 
 /// Append-only: each entry runs once, tracked by `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_studio.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql"), include_str!("../migrations/002_studio.sql"), include_str!("../migrations/003_chat.sql")];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -34,8 +34,8 @@ mod tests {
         let v: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, MIGRATIONS.len());
         let n: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('channels','molds','ideas','videos','jobs','analytics_daily','providers','settings','secrets')", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('channels','molds','ideas','videos','jobs','analytics_daily','providers','settings','secrets','chats','chat_messages')", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 9);
+        assert_eq!(n, 11);
     }
 }
