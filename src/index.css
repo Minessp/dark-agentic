@@ -1,0 +1,24 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --color-ink: #0b0b0d;
+  --color-panel: #131316;
+  --color-raised: #1a1a1f;
+  --color-line: #26262d;
+  --color-mute: #8b8b96;
+  --color-ember: #e8743b;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-ink);
+  color: #e7e7ea;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+::selection { background: color-mix(in oklab, var(--color-ember) 40%, transparent); }
+:focus-visible { outline: 2px solid var(--color-ember); outline-offset: 2px; }
