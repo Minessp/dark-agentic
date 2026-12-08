@@ -1,9 +1,22 @@
 mod ai;
 mod db;
+mod google;
+mod ideas;
 mod library;
+mod media;
+mod pipeline;
+mod publish;
+mod secrets;
+mod studio;
 mod tools;
 
+use std::path::PathBuf;
 use tauri::Manager;
+
+/// %APPDATA%\com.darkhub.app: database, channel kits, rendered videos.
+pub fn data_dir(app: &tauri::AppHandle) -> PathBuf {
+    app.path().app_data_dir().expect("app data dir")
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -15,17 +28,38 @@ pub fn run() {
             let conn = db::open(&dir.join("hub.db"))?;
             app.manage(db::Db(std::sync::Mutex::new(conn)));
             ai::init_workdir();
+            pipeline::resume_unfinished(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tools::detect_tools,
             ai::chat_send,
+            ai::list_models,
+            secrets::get_settings,
+            secrets::save_setting,
             library::list_channels,
             library::create_channel,
             library::delete_channel,
             library::list_molds,
             library::save_mold,
             library::delete_mold,
+            studio::generate_identity,
+            studio::generate_kit,
+            studio::connect_channel,
+            studio::apply_branding,
+            studio::get_vault,
+            studio::save_vault,
+            ideas::hunt_ideas,
+            ideas::list_ideas,
+            ideas::list_niches,
+            pipeline::create_videos,
+            pipeline::retry_video,
+            pipeline::list_videos,
+            pipeline::update_video_meta,
+            pipeline::delete_video,
+            publish::publish_video,
+            publish::sync_analytics,
+            publish::dashboard,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

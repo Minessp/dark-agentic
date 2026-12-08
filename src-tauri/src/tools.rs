@@ -27,18 +27,16 @@ struct Spec {
 }
 
 const SPECS: &[Spec] = &[
-    Spec { id: "gemini", label: "Gemini CLI", kind: "ai", bin: "gemini", version_args: &["--version"],
-        install_hint: "npm i -g @google/gemini-cli", login_hint: Some("Rode `gemini` no terminal e escolha Login with Google") },
+    Spec { id: "antigravity", label: "Antigravity CLI (Gemini, Claude, GPT)", kind: "ai", bin: "agy", version_args: &["--version"],
+        install_hint: "Instale o Antigravity em antigravity.google", login_hint: Some("Abra o Antigravity e entre com sua conta Google") },
     Spec { id: "claude", label: "Claude Code", kind: "ai", bin: "claude", version_args: &["--version"],
         install_hint: "npm i -g @anthropic-ai/claude-code", login_hint: Some("Rode `claude` no terminal e faça /login") },
     Spec { id: "codex", label: "Codex CLI (ChatGPT)", kind: "ai", bin: "codex", version_args: &["--version"],
         install_hint: "npm i -g @openai/codex", login_hint: Some("Rode `codex login` no terminal") },
     Spec { id: "ffmpeg", label: "FFmpeg", kind: "media", bin: "ffmpeg", version_args: &["-version"],
-        install_hint: "winget install Gyan.FFmpeg", login_hint: None },
+        install_hint: "winget install Gyan.FFmpeg (precisa de libx264)", login_hint: None },
     Spec { id: "ytdlp", label: "yt-dlp", kind: "media", bin: "yt-dlp", version_args: &["--version"],
         install_hint: "winget install yt-dlp.yt-dlp", login_hint: None },
-    Spec { id: "whisper", label: "whisper.cpp", kind: "media", bin: "whisper-cli", version_args: &["--help"],
-        install_hint: "Baixe em github.com/ggml-org/whisper.cpp/releases e coloque whisper-cli no PATH", login_hint: None },
 ];
 
 /// Builds a command that never flashes a console window on Windows.
@@ -58,6 +56,43 @@ pub async fn run(program: &PathBuf, args: &[&str], timeout: Duration) -> Option<
     Some((out.status.success(), text))
 }
 
+/// First ffmpeg with libx264 (minimal builds lack it): PATH entries, then the winget package.
+fn best_ffmpeg() -> Option<PathBuf> {
+    static BEST: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BEST.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = which::which_all("ffmpeg").map(|i| i.collect()).unwrap_or_default();
+        let packages = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Microsoft").join("WinGet").join("Packages");
+        for pkg in std::fs::read_dir(&packages).into_iter().flatten().flatten() {
+            if pkg.file_name().to_string_lossy().starts_with("Gyan.FFmpeg") {
+                for build in std::fs::read_dir(pkg.path()).into_iter().flatten().flatten() {
+                    candidates.push(build.path().join("bin").join("ffmpeg.exe"));
+                }
+            }
+        }
+        candidates.into_iter().filter(|p| p.exists()).find(|p| {
+            let mut cmd = std::process::Command::new(p);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.args(["-hide_banner", "-encoders"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libx264"))
+        })
+    })
+    .clone()
+}
+
+/// Finds a tool by id: PATH first, then known install locations.
+pub fn resolve(id: &str) -> Option<PathBuf> {
+    match id {
+        "ffmpeg" => return best_ffmpeg(),
+        "ffprobe" => return best_ffmpeg().map(|p| p.with_file_name("ffprobe.exe")).filter(|p| p.exists()),
+        _ => {}
+    }
+    let spec = SPECS.iter().find(|s| s.id == id)?;
+    which::which(spec.bin).ok().or_else(|| {
+        let p = home().join(".gemini").join("bin").join("agy.exe");
+        (id == "antigravity" && p.exists()).then_some(p)
+    })
+}
+
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
 }
@@ -65,7 +100,10 @@ fn home() -> PathBuf {
 async fn logged_in(id: &str, path: &PathBuf) -> Option<bool> {
     let t = Duration::from_secs(20);
     match id {
-        "gemini" => Some(home().join(".gemini").join("oauth_creds.json").exists()),
+        "antigravity" => {
+            let (ok, out) = run(path, &["usage"], t).await?;
+            Some(ok && out.contains("Limit"))
+        }
         "claude" => {
             let (_, out) = run(path, &["auth", "status"], t).await?;
             let json: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
@@ -80,7 +118,7 @@ async fn logged_in(id: &str, path: &PathBuf) -> Option<bool> {
 }
 
 async fn check(spec: &Spec) -> ToolStatus {
-    let path = which::which(spec.bin).ok();
+    let path = resolve(spec.id);
     let (mut version, mut logged) = (None, None);
     if let Some(p) = &path {
         if let Some((_, out)) = run(p, spec.version_args, Duration::from_secs(15)).await {

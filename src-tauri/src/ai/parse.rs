@@ -52,25 +52,32 @@ pub fn claude(line: &str) -> Vec<Event> {
     out
 }
 
-pub fn gemini(line: &str) -> Vec<Event> {
+/// Antigravity CLI (`agy --output-format stream-json`).
+pub fn antigravity(line: &str) -> Vec<Event> {
     let Some(v) = json(line) else { return vec![] };
-    let mut out = vec![];
-    out.extend(s(&v["session_id"]).map(Event::Session));
-    match v["type"].as_str() {
-        Some("message") if v["role"] == "assistant" => out.extend(s(&v["content"]).map(Event::Delta)),
-        Some("tool_use") => out.extend(s(&v["tool_name"]).map(Event::Tool)),
-        Some("error") => out.extend(s(&v["message"]).map(Event::Error)),
-        Some("result") if v["status"] == "error" => {
-            out.push(Event::Error(s(&v["error"]["message"]).unwrap_or_else(|| "erro do Gemini".into())))
+    match v["event"].as_str() {
+        Some("init") => s(&v["conversation_id"]).map(Event::Session).into_iter().collect(),
+        Some("step_update") => {
+            let st = &v["step_update"];
+            match st["step_type"].as_str() {
+                Some("agent_response") => s(&st["text_delta"]).map(Event::Delta).into_iter().collect(),
+                Some("user_input" | "system_message") | None => vec![],
+                Some(other) if st["state"] == "DONE" => vec![Event::Tool(other.to_owned())],
+                _ => vec![],
+            }
         }
-        // Non-stream `-o json`: {"response": "...", "error": {...}}
-        None => {
-            out.extend(s(&v["response"]).map(Event::Final));
-            out.extend(s(&v["error"]["message"]).map(Event::Error));
+        Some("result") => {
+            let r = &v["result"];
+            let mut out: Vec<Event> = s(&r["conversation_id"]).map(Event::Session).into_iter().collect();
+            if r["status"] == "SUCCESS" {
+                out.extend(s(&r["response"]).map(Event::Final));
+            } else {
+                out.push(Event::Error(s(&r["error"]).unwrap_or_else(|| "erro do Antigravity".into())));
+            }
+            out
         }
-        _ => {}
+        _ => vec![],
     }
-    out
 }
 
 pub fn codex(line: &str) -> Vec<Event> {
@@ -112,12 +119,16 @@ mod tests {
     }
 
     #[test]
-    fn gemini_stream_and_plain_json() {
-        assert_eq!(gemini(r#"{"type":"init","session_id":"s1"}"#), vec![Event::Session("s1".into())]);
-        let msg = r#"{"type":"message","role":"assistant","content":"oi","delta":true}"#;
-        assert_eq!(gemini(msg), vec![Event::Delta("oi".into())]);
-        assert!(gemini(r#"{"type":"message","role":"user","content":"x"}"#).is_empty());
-        assert_eq!(gemini(r#"{"response":"pronto"}"#), vec![Event::Final("pronto".into())]);
+    fn antigravity_events() {
+        assert_eq!(antigravity(r#"{"event":"init","conversation_id":"c1","init":{}}"#), vec![Event::Session("c1".into())]);
+        let d = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"ok"}}"#;
+        assert_eq!(antigravity(d), vec![Event::Delta("ok".into())]);
+        let u = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"user_input"}}"#;
+        assert!(antigravity(u).is_empty());
+        let ok = r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok\n"}}"#;
+        assert_eq!(antigravity(ok), vec![Event::Session("c1".into()), Event::Final("ok\n".into())]);
+        let err = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"quota"}}"#;
+        assert_eq!(antigravity(err), vec![Event::Error("quota".into())]);
     }
 
     #[test]

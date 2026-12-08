@@ -10,11 +10,17 @@ fn err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct Channel {
     pub id: i64,
     pub name: String,
     pub handle: Option<String>,
+    pub youtube_channel_id: Option<String>,
+    pub identity: serde_json::Value,
+    pub subscribers: Option<i64>,
+    pub connected: bool,
+    pub banner: Option<String>,
+    pub avatar: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -46,8 +52,20 @@ fn mold_row(r: &Row) -> rusqlite::Result<Mold> {
 }
 
 pub fn channels(c: &Connection) -> rusqlite::Result<Vec<Channel>> {
-    let mut st = c.prepare("SELECT id, name, handle FROM channels ORDER BY name")?;
-    st.query_map([], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, handle: r.get(2)? }))?.collect()
+    let mut st = c.prepare("SELECT id, name, handle, youtube_channel_id, identity, subscribers FROM channels ORDER BY name")?;
+    let mut list: Vec<Channel> = st
+        .query_map([], |r| {
+            Ok(Channel {
+                id: r.get(0)?, name: r.get(1)?, handle: r.get(2)?, youtube_channel_id: r.get(3)?,
+                identity: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+                subscribers: r.get(5)?, connected: false, banner: None, avatar: None,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for ch in &mut list {
+        ch.connected = crate::secrets::has(c, &format!("yt_refresh:{}", ch.id));
+    }
+    Ok(list)
 }
 
 pub fn molds(c: &Connection) -> rusqlite::Result<Vec<Mold>> {
@@ -80,8 +98,15 @@ pub fn upsert_mold(c: &Connection, m: &Mold) -> rusqlite::Result<i64> {
 }
 
 #[tauri::command]
-pub fn list_channels(db: State<Db>) -> R<Vec<Channel>> {
-    channels(&db.0.lock().unwrap()).map_err(err)
+pub fn list_channels(app: tauri::AppHandle, db: State<Db>) -> R<Vec<Channel>> {
+    let mut list = channels(&db.0.lock().unwrap()).map_err(err)?;
+    for ch in &mut list {
+        let dir = crate::data_dir(&app).join("channels").join(ch.id.to_string());
+        let file = |n: &str| Some(dir.join(n)).filter(|p| p.exists()).map(|p| p.display().to_string());
+        ch.banner = file("banner.png");
+        ch.avatar = file("avatar.png");
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -97,7 +122,10 @@ pub fn create_channel(db: State<Db>, name: String, handle: Option<String>) -> R<
 
 #[tauri::command]
 pub fn delete_channel(db: State<Db>, id: i64) -> R<()> {
-    db.0.lock().unwrap().execute("DELETE FROM channels WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+    let c = db.0.lock().unwrap();
+    // Tokens and vault go with the channel.
+    c.execute("DELETE FROM secrets WHERE key IN (?1, ?2)", params![format!("yt_refresh:{id}"), format!("vault:{id}")]).map_err(err)?;
+    c.execute("DELETE FROM channels WHERE id = ?1", [id]).map(|_| ()).map_err(err)
 }
 
 #[tauri::command]

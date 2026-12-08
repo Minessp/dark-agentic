@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import { BarChart3, Clapperboard, Layers, MessageSquare, Radar, Send, Settings, type LucideIcon } from "lucide-react";
 import Chat from "./pages/Chat";
 import Config from "./pages/Config";
+import Moldes from "./pages/Moldes";
 
 type Page = { id: string; label: string; icon: LucideIcon; phase?: string };
 
 const PAGES: Page[] = [
   { id: "ideias", label: "Ideias", icon: Radar, phase: "F2" },
-  { id: "moldes", label: "Moldes", icon: Layers, phase: "F2" },
+  { id: "moldes", label: "Moldes", icon: Layers },
   { id: "producao", label: "Produção", icon: Clapperboard, phase: "F3" },
   { id: "fila", label: "Fila", icon: Send, phase: "F4" },
   { id: "painel", label: "Painel", icon: BarChart3, phase: "F5" },
@@ -58,6 +59,8 @@ export default function App() {
           <Config />
         ) : page === "chat" ? (
           <Chat />
+        ) : page === "moldes" ? (
+          <Moldes />
         ) : (
           <div className="grid h-full place-items-center text-sm text-mute">
             {current.label}: chega na fase {current.phase}.
