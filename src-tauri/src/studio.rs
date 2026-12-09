@@ -3,7 +3,7 @@ use crate::{ai, data_dir, db::Db, google, media::kit, secrets};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Serialize, Deserialize)]
 pub struct Identity {
@@ -86,19 +86,26 @@ Formato JSON: {{\"name\":\"\",\"handle\":\"\",\"description\":\"\",\"keywords\":
     );
     let id: Identity = ai::run_json(provider, model.as_deref(), &prompt, Duration::from_secs(600)).await?;
     let (_, _, connected) = identity_of(&app, channel_id)?;
-    let db = app.state::<Db>();
-    let c = db.0.lock().unwrap();
-    save_previous_snapshot(&c, channel_id)?;
-    let val = serde_json::to_value(&id).map_err(|e| e.to_string())?;
-    apply_identity_update(&c, channel_id, &val, Some(&id.name), connected)?;
+    {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        save_previous_snapshot(&c, channel_id)?;
+        let val = serde_json::to_value(&id).map_err(|e| e.to_string())?;
+        apply_identity_update(&c, channel_id, &val, Some(&id.name), connected)?;
+    }
+    let _ = app.emit("channels", channel_id);
     Ok(())
 }
 
 /// Restores the previous identity snapshot (swapping current <-> previous so the user can also redo).
 #[tauri::command]
-pub fn undo_identity(db: State<Db>, channel_id: i64) -> Result<(), String> {
-    let c = db.0.lock().unwrap();
-    undo_identity_inner(&c, channel_id)
+pub fn undo_identity(app: AppHandle, db: State<Db>, channel_id: i64) -> Result<(), String> {
+    {
+        let c = db.0.lock().unwrap();
+        undo_identity_inner(&c, channel_id)?;
+    }
+    let _ = app.emit("channels", channel_id);
+    Ok(())
 }
 
 fn undo_identity_inner(c: &rusqlite::Connection, channel_id: i64) -> Result<(), String> {
@@ -117,9 +124,13 @@ fn undo_identity_inner(c: &rusqlite::Connection, channel_id: i64) -> Result<(), 
 
 /// Saves manual edits to a channel's identity (keeping a snapshot of the prior identity for undo).
 #[tauri::command]
-pub fn save_identity(db: State<Db>, channel_id: i64, identity: Value) -> Result<(), String> {
-    let c = db.0.lock().unwrap();
-    save_identity_inner(&c, channel_id, identity)
+pub fn save_identity(app: AppHandle, db: State<Db>, channel_id: i64, identity: Value) -> Result<(), String> {
+    {
+        let c = db.0.lock().unwrap();
+        save_identity_inner(&c, channel_id, identity)?;
+    }
+    let _ = app.emit("channels", channel_id);
+    Ok(())
 }
 
 fn save_identity_inner(c: &rusqlite::Connection, channel_id: i64, identity: Value) -> Result<(), String> {
@@ -148,12 +159,17 @@ pub async fn generate_kit(app: AppHandle, channel_id: i64) -> Result<(), String>
         kit::avatar(&name, &a, &b, &dir.join("avatar.png"))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("channels", channel_id);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn connect_channel(app: AppHandle, channel_id: i64) -> Result<(), String> {
-    google::connect(&app, channel_id).await
+    google::connect(&app, channel_id).await?;
+    let _ = app.emit("channels", channel_id);
+    let _ = app.emit("dashboard", channel_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -166,7 +182,9 @@ pub async fn apply_branding(app: AppHandle, channel_id: i64) -> Result<(), Strin
     if !banner.exists() {
         return Err("Gere o kit visual primeiro".into());
     }
-    google::apply_branding(&app, channel_id, &banner, &identity).await
+    google::apply_branding(&app, channel_id, &banner, &identity).await?;
+    let _ = app.emit("channels", channel_id);
+    Ok(())
 }
 
 /// Vault entries are a JSON object chosen by the UI (email, password, recovery, 2FA codes, notes).
@@ -176,9 +194,11 @@ pub fn get_vault(db: State<Db>, channel_id: i64) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn save_vault(db: State<Db>, channel_id: i64, data: String) -> Result<(), String> {
+pub fn save_vault(app: AppHandle, db: State<Db>, channel_id: i64, data: String) -> Result<(), String> {
     serde_json::from_str::<Value>(&data).map_err(|e| format!("cofre inválido: {e}"))?;
-    secrets::set(&db.0.lock().unwrap(), &format!("vault:{channel_id}"), &data)
+    secrets::set(&db.0.lock().unwrap(), &format!("vault:{channel_id}"), &data)?;
+    let _ = app.emit("vault", channel_id);
+    Ok(())
 }
 
 #[cfg(test)]

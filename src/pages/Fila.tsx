@@ -14,8 +14,19 @@ function defaultSlot(offsetDays: number) {
 }
 const toLocalInput = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
+const ACTIVE_STATUSES = new Set(["idea", "script", "voice", "visuals", "render", "thumb"]);
+
 export default function Fila() {
-  const videos = useQuery({ queryKey: ["videos"], queryFn: listVideos });
+  const videos = useQuery({
+    queryKey: ["videos"],
+    queryFn: listVideos,
+    refetchInterval: (q) =>
+      q.state.data?.some(
+        (v) => ACTIVE_STATUSES.has(v.status) || v.progress.startsWith("Enviando") || v.progress === "Na fila de upload",
+      )
+        ? 1500
+        : false,
+  });
   const all = videos.data ?? [];
   const ready = all.filter((v) => v.status === "ready");
   const done = all

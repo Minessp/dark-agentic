@@ -2,7 +2,7 @@
 use crate::db::Db;
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 type R<T> = Result<T, String>;
 
@@ -112,23 +112,34 @@ pub fn list_channels(app: tauri::AppHandle, db: State<Db>) -> R<Vec<Channel>> {
 }
 
 #[tauri::command]
-pub fn create_channel(db: State<Db>, name: String, handle: Option<String>) -> R<i64> {
+pub fn create_channel(app: AppHandle, db: State<Db>, name: String, handle: Option<String>) -> R<i64> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Nome do canal vazio".into());
     }
-    let c = db.0.lock().unwrap();
-    c.execute("INSERT INTO channels (name, handle) VALUES (?1, ?2)", params![name, handle]).map_err(err)?;
-    Ok(c.last_insert_rowid())
+    let id = {
+        let c = db.0.lock().unwrap();
+        c.execute("INSERT INTO channels (name, handle) VALUES (?1, ?2)", params![name, handle]).map_err(err)?;
+        c.last_insert_rowid()
+    };
+    let _ = app.emit("channels", id);
+    let _ = app.emit("dashboard", id);
+    Ok(id)
 }
 
 #[tauri::command]
-pub fn delete_channel(db: State<Db>, id: i64) -> R<()> {
-    let c = db.0.lock().unwrap();
-    // Tokens and vault go with the channel.
-    c.execute("DELETE FROM secrets WHERE key IN (?1, ?2)", params![format!("yt_refresh:{id}"), format!("vault:{id}")]).map_err(err)?;
-    c.execute("DELETE FROM settings WHERE key = ?1", [format!("channel_prev_identity:{id}")]).map_err(err)?;
-    c.execute("DELETE FROM channels WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+pub fn delete_channel(app: AppHandle, db: State<Db>, id: i64) -> R<()> {
+    {
+        let c = db.0.lock().unwrap();
+        // Tokens and vault go with the channel.
+        c.execute("DELETE FROM secrets WHERE key IN (?1, ?2)", params![format!("yt_refresh:{id}"), format!("vault:{id}")]).map_err(err)?;
+        c.execute("DELETE FROM settings WHERE key = ?1", [format!("channel_prev_identity:{id}")]).map_err(err)?;
+        c.execute("DELETE FROM channels WHERE id = ?1", [id]).map_err(err)?;
+    }
+    let _ = app.emit("channels", id);
+    let _ = app.emit("molds", id);
+    let _ = app.emit("dashboard", id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -137,16 +148,20 @@ pub fn list_molds(db: State<Db>) -> R<Vec<Mold>> {
 }
 
 #[tauri::command]
-pub fn save_mold(db: State<Db>, mold: Mold) -> R<i64> {
+pub fn save_mold(app: AppHandle, db: State<Db>, mold: Mold) -> R<i64> {
     if mold.name.trim().is_empty() {
         return Err("Nome do molde vazio".into());
     }
-    upsert_mold(&db.0.lock().unwrap(), &mold).map_err(err)
+    let id = upsert_mold(&db.0.lock().unwrap(), &mold).map_err(err)?;
+    let _ = app.emit("molds", id);
+    Ok(id)
 }
 
 #[tauri::command]
-pub fn delete_mold(db: State<Db>, id: i64) -> R<()> {
-    db.0.lock().unwrap().execute("DELETE FROM molds WHERE id = ?1", [id]).map(|_| ()).map_err(err)
+pub fn delete_mold(app: AppHandle, db: State<Db>, id: i64) -> R<()> {
+    db.0.lock().unwrap().execute("DELETE FROM molds WHERE id = ?1", [id]).map_err(err)?;
+    let _ = app.emit("molds", id);
+    Ok(())
 }
 
 #[cfg(test)]

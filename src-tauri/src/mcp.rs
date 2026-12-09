@@ -228,7 +228,7 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
             }
             Ok(v)
         }
-        "create_channel" => val(library::create_channel(app.state(), text("name").unwrap_or_default(), None)).map(|id| json!({ "id": id })),
+        "create_channel" => val(library::create_channel(app.clone(), app.state(), text("name").unwrap_or_default(), None)).map(|id| json!({ "id": id })),
         "list_molds" => val(library::list_molds(app.state())),
         "save_mold" => {
             let mut base = match int("id").filter(|&i| i > 0) {
@@ -240,7 +240,7 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
                 base[k] = v.clone();
             }
             let mold: library::Mold = serde_json::from_value(base).map_err(|e| e.to_string())?;
-            val(library::save_mold(app.state(), mold)).map(|id| json!({ "id": id }))
+            val(library::save_mold(app.clone(), app.state(), mold)).map(|id| json!({ "id": id }))
         }
         "hunt_ideas" => {
             let max_age = a["max_age_days"].as_u64().map(|d| d as u32);
@@ -317,7 +317,7 @@ fn call(app: &AppHandle, name: &str, a: Value) -> Result<Value, String> {
                 Some(t) => serde_json::from_value(t.clone()).map_err(|e| e.to_string())?,
                 None => serde_json::from_str(&cur.2).unwrap_or_default(),
             };
-            pipeline::update_video_meta(app.state(), id, text("title").or(cur.0).unwrap_or_default(), text("description").or(cur.1).unwrap_or_default(), tags)?;
+            pipeline::update_video_meta(app.clone(), app.state(), id, text("title").or(cur.0).unwrap_or_default(), text("description").or(cur.1).unwrap_or_default(), tags)?;
             Ok(json!({ "ok": true }))
         }
         "retry_video" => {

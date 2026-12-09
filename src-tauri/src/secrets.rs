@@ -2,7 +2,7 @@
 use crate::db::Db;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::ffi::c_void;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 #[repr(C)]
 struct Blob {
@@ -96,18 +96,21 @@ pub fn get_settings(db: State<Db>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_setting(db: State<Db>, key: String, value: String) -> Result<(), String> {
-    let c = db.0.lock().unwrap();
-    let value = value.trim();
-    if SECRET_SETTINGS.contains(&key.as_str()) {
-        set(&c, &key, value)
-    } else if PLAIN_SETTINGS.contains(&key.as_str()) {
-        c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    } else {
-        Err(format!("configuração desconhecida: {key}"))
+pub fn save_setting(app: AppHandle, db: State<Db>, key: String, value: String) -> Result<(), String> {
+    {
+        let c = db.0.lock().unwrap();
+        let value = value.trim();
+        if SECRET_SETTINGS.contains(&key.as_str()) {
+            set(&c, &key, value)?;
+        } else if PLAIN_SETTINGS.contains(&key.as_str()) {
+            c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])
+                .map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("configuração desconhecida: {key}"));
+        }
     }
+    let _ = app.emit("settings", &key);
+    Ok(())
 }
 
 #[cfg(test)]

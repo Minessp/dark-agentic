@@ -27,9 +27,13 @@ mod tests {
         let ga = Provider::Antigravity.args(None, None, &[], true, true);
         assert!(ga.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(ga.iter().any(|x| x.contains("mcp(*)")));
+        assert!(!ga.contains(&"--disable-slash-commands".to_string()));
         let gs = Provider::Antigravity.args(None, None, &[], true, false);
         assert!(!gs.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(gs.iter().any(|x| x.contains("mcp(*)")));
+        assert!(!gs.contains(&"--disable-slash-commands".to_string()));
+        let g_non_agent = Provider::Antigravity.args(None, None, &[], false, false);
+        assert!(g_non_agent.contains(&"--disable-slash-commands".to_string()));
     }
 
     #[test]
@@ -69,7 +73,13 @@ impl Provider {
         let mcp = crate::mcp::URL.get().filter(|_| agent);
         let (model, effort) = split_model(model);
         let mut a: Vec<String> = match self {
-            Provider::Antigravity => ["--output-format", "stream-json", "--input-format", "stream-json", "--disable-slash-commands"].map(String::from).to_vec(),
+            Provider::Antigravity => {
+                let mut v = ["--output-format", "stream-json", "--input-format", "stream-json"].map(String::from).to_vec();
+                if !agent {
+                    v.push("--disable-slash-commands".into());
+                }
+                v
+            }
             Provider::Claude => ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"].map(String::from).to_vec(),
             // codex always emits JSONL events; `-` = read prompt from stdin.
             Provider::Codex => {
@@ -167,6 +177,7 @@ impl Drop for KillTree {
 }
 
 /// Runs one prompt and calls `on_event` per parsed event. Returns the full text and session id.
+/// When `timeout` is `None`, waits indefinitely until the CLI finishes or the task is aborted.
 pub async fn run(
     p: Provider,
     model: Option<&str>,
@@ -175,7 +186,7 @@ pub async fn run(
     dirs: &[String],
     agent: bool,
     auto_approve: bool,
-    timeout: Duration,
+    timeout: Option<Duration>,
     mut on_event: impl FnMut(&Event),
 ) -> Result<(String, Option<String>), String> {
     let bin = tools::resolve(p.tool_id()).ok_or_else(|| format!("{} não encontrado. Veja Config.", p.tool_id()))?;
@@ -234,7 +245,16 @@ pub async fn run(
             }
         }
     };
-    tokio::time::timeout(timeout, read).await.map_err(|_| format!("{} excedeu {}s", p.tool_id(), timeout.as_secs()))?;
+    match timeout {
+        Some(limit) => {
+            tokio::time::timeout(limit, read)
+                .await
+                .map_err(|_| format!("{} excedeu {}s", p.tool_id(), limit.as_secs()))?;
+        }
+        None => {
+            read.await;
+        }
+    }
 
     let status = child.wait().await.map_err(|e| e.to_string())?;
     tree.0 = None; // exited normally; its pid may be reused from here on
@@ -251,12 +271,12 @@ pub async fn run(
 /// Asks for JSON matching `T`. One corrective retry when parsing fails.
 pub async fn run_json<T: DeserializeOwned>(p: Provider, model: Option<&str>, prompt: &str, timeout: Duration) -> Result<T, String> {
     let ask = format!("{prompt}\n\nResponda APENAS com JSON válido, sem texto antes ou depois, sem cercas de código.");
-    let (text, session) = run(p, model, &ask, None, &[], false, false, timeout, |_| {}).await?;
+    let (text, session) = run(p, model, &ask, None, &[], false, false, Some(timeout), |_| {}).await?;
     match parse::extract_json(&text) {
         Ok(v) => Ok(v),
         Err(e) => {
             let fix = format!("Seu JSON é inválido ({e}). Reenvie só o JSON corrigido.");
-            let (text, _) = run(p, model, &fix, session.as_deref(), &[], false, false, timeout, |_| {}).await?;
+            let (text, _) = run(p, model, &fix, session.as_deref(), &[], false, false, Some(timeout), |_| {}).await?;
             parse::extract_json(&text).map_err(|e| format!("JSON inválido após retry: {e}"))
         }
     }

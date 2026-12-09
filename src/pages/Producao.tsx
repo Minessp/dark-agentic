@@ -10,7 +10,11 @@ const STEPS: Video["status"][] = ["script", "voice", "visuals", "render", "thumb
 const IN_PROGRESS = ["idea", "script", "voice", "visuals", "render", "thumb"];
 
 export default function Producao() {
-  const videos = useQuery({ queryKey: ["videos"], queryFn: listVideos });
+  const videos = useQuery({
+    queryKey: ["videos"],
+    queryFn: listVideos,
+    refetchInterval: (q) => (q.state.data?.some((v) => IN_PROGRESS.includes(v.status)) ? 1500 : false),
+  });
   const [sel, setSel] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
   const list = (videos.data ?? []).filter((v) => !["scheduled", "published"].includes(v.status));
@@ -174,12 +178,13 @@ function Detail({ v, onClose }: { v: Video; onClose: () => void }) {
   const refresh = () => qc.invalidateQueries({ queryKey: ["videos"] });
   const [title, setTitle] = useState(v.title ?? "");
   const [desc, setDesc] = useState(v.description ?? "");
-  const [tags, setTags] = useState(v.tags.join(", "));
+  const tagsKey = v.tags.join(", ");
+  const [tags, setTags] = useState(tagsKey);
   useEffect(() => {
     setTitle(v.title ?? "");
     setDesc(v.description ?? "");
-    setTags(v.tags.join(", "));
-  }, [v.title, v.description, v.tags]);
+    setTags(tagsKey);
+  }, [v.title, v.description, tagsKey]);
 
   const save = useMutation({
     mutationFn: () =>

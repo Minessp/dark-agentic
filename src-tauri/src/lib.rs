@@ -50,6 +50,7 @@ pub fn run() {
             chat::chat_save_attachment,
             chat::chat_unqueue,
             chat::chat_stop,
+            chat::chat_slash_commands,
             ai::list_models,
             secrets::get_settings,
             secrets::save_setting,

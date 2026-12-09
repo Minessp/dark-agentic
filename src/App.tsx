@@ -24,8 +24,18 @@ import Ideias from "./pages/Ideias";
 import Moldes from "./pages/Moldes";
 import Painel from "./pages/Painel";
 import Producao from "./pages/Producao";
+import { listVideos, type Video } from "./ui";
 
 type Page = { id: string; label: string; icon: LucideIcon };
+type VideoProgressPayload = {
+  id: number;
+  status?: Video["status"];
+  progress?: string;
+  error?: string | null;
+};
+
+const ACTIVE_VIDEO_STATUSES = new Set<Video["status"]>(["idea", "script", "voice", "visuals", "render", "thumb"]);
+const isVideoUploading = (v: Video) => v.progress.startsWith("Enviando") || v.progress === "Na fila de upload";
 
 const PAGES: Page[] = [
   { id: "canais", label: "Canais", icon: Tv },
@@ -61,21 +71,80 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // The backend announces every video and chat state change.
+  // Global live sync: every backend mutation or progress tick updates active tabs immediately
+  // and marks inactive tabs stale so switching tabs always shows fresh data too.
   useEffect(() => {
-    const unV = listen("videos", () => qc.invalidateQueries({ queryKey: ["videos"] }));
-    const unC = listen("chats", () => qc.invalidateQueries({ queryKey: ["chats"] }));
+    let dead = false;
+    const unsubs: (() => void)[] = [];
+    const register = (p: Promise<() => void>) =>
+      p.then((fn) => {
+        if (dead) fn();
+        else unsubs.push(fn);
+      });
+
+    const syncKeys = (...keys: readonly (readonly unknown[])[]) => {
+      for (const queryKey of keys) {
+        void qc.invalidateQueries({ queryKey, refetchType: "none" });
+        void qc.refetchQueries({ queryKey, type: "active" }, { cancelRefetch: true });
+      }
+    };
+
+    // Instant 0ms cache patch for live render / upload progress ticks.
+    register(
+      listen<VideoProgressPayload>("video_progress", ({ payload: p }) => {
+        let found = false;
+        qc.setQueryData<Video[]>(["videos"], (old) => {
+          if (!old) return old;
+          const idx = old.findIndex((v) => v.id === p.id);
+          if (idx === -1) return old;
+          found = true;
+          const cur = old[idx];
+          const next: Video = {
+            ...cur,
+            status: p.status ?? cur.status,
+            progress: p.progress !== undefined ? p.progress : cur.progress,
+            error: p.error !== undefined ? p.error : cur.error,
+          };
+          const copy = old.slice();
+          copy[idx] = next;
+          return copy;
+        });
+        if (!found) syncKeys(["videos"]);
+      }),
+    );
+
+    register(listen("videos", () => syncKeys(["videos"], ["dashboard"])));
+    register(listen("chats", () => syncKeys(["chats"])));
+    register(listen("channels", () => syncKeys(["channels"], ["dashboard"])));
+    register(listen("molds", () => syncKeys(["molds"])));
+    register(listen("ideas", () => syncKeys(["ideas"], ["niches"])));
+    register(listen("dashboard", () => syncKeys(["dashboard"])));
+    register(listen("settings", () => syncKeys(["settings"])));
+    register(listen("vault", () => syncKeys(["vault"])));
+
     return () => {
-      void unV.then((f) => f());
-      void unC.then((f) => f());
+      dead = true;
+      unsubs.forEach((fn) => fn());
     };
   }, [qc]);
 
   const chats = useQuery({
     queryKey: ["chats"],
     queryFn: () => invoke<{ id: number; running: boolean }[]>("chat_list"),
+    refetchInterval: (q) => (q.state.data?.some((c) => c.running) ? 2000 : false),
   });
-  const chatRunning = !!chats.data?.some((c) => c.running);
+  const videos = useQuery({
+    queryKey: ["videos"],
+    queryFn: listVideos,
+    refetchInterval: (q) =>
+      q.state.data?.some((v) => ACTIVE_VIDEO_STATUSES.has(v.status) || isVideoUploading(v)) ? 1500 : false,
+  });
+
+  const busyPages: Record<string, boolean> = {
+    chat: !!chats.data?.some((c) => c.running),
+    producao: !!videos.data?.some((v) => ACTIVE_VIDEO_STATUSES.has(v.status)),
+    fila: !!videos.data?.some((v) => isVideoUploading(v)),
+  };
 
   const pickPage = (id: string) => {
     setPage(id);
@@ -99,7 +168,7 @@ export default function App() {
                 <X size={15} />
               </button>
             </div>
-            <NavItems page={page} compact={false} chatRunning={chatRunning} onPick={pickPage} />
+            <NavItems page={page} compact={false} busyPages={busyPages} onPick={pickPage} />
           </nav>
         </div>
       )}
@@ -135,7 +204,7 @@ export default function App() {
           </button>
         </div>
 
-        <NavItems page={page} compact={collapsed} responsiveCompact={!collapsed} chatRunning={chatRunning} onPick={pickPage} />
+        <NavItems page={page} compact={collapsed} responsiveCompact={!collapsed} busyPages={busyPages} onPick={pickPage} />
       </nav>
 
       <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
@@ -167,20 +236,20 @@ function NavItems({
   page,
   compact,
   responsiveCompact = false,
-  chatRunning = false,
+  busyPages = {},
   onPick,
 }: {
   page: string;
   compact: boolean;
   responsiveCompact?: boolean;
-  chatRunning?: boolean;
+  busyPages?: Record<string, boolean>;
   onPick: (id: string) => void;
 }) {
   return (
     <>
       {PAGES.map((p, i) => {
         const active = p.id === page;
-        const busy = p.id === "chat" && chatRunning;
+        const busy = !!busyPages[p.id];
         const labelVisibility = compact ? "hidden" : responsiveCompact ? "hidden lg:inline" : "inline";
         const kbdVisibility = compact ? "hidden" : responsiveCompact ? "hidden lg:inline" : "inline";
         return (
@@ -201,7 +270,7 @@ function NavItems({
             <span className={`flex-1 truncate ${labelVisibility}`}>{p.label}</span>
             {busy && (
               <span
-                aria-label="Chat em execução"
+                aria-label={`${p.label} em execução`}
                 className={`size-2 shrink-0 animate-pulse rounded-full bg-ember ${
                   compact ? "absolute top-1.5 right-1.5" : responsiveCompact ? "absolute top-1.5 right-1.5 lg:static" : ""
                 }`}

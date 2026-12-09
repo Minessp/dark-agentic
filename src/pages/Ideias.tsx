@@ -99,10 +99,10 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
           className="flex w-full flex-wrap items-center gap-2 sm:w-auto"
         >
           <input
-            className={`${input} flex-1 sm:w-52 sm:flex-none lg:w-60`}
+            className={`${input} flex-1 sm:w-52 sm:flex-none lg:w-64`}
             value={niche}
             onChange={(e) => setNiche(e.target.value)}
-            placeholder="Nicho, em qualquer idioma"
+            placeholder="Nicho ou palavras-chave…"
           />
           <div className="flex flex-1 items-center gap-1.5 sm:flex-none">
             <select
@@ -168,6 +168,15 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
         <div className="flex items-center gap-1.5 text-[12px] text-mute">
           <Calendar size={12} className="text-fg/80" />
           <span>Janela: {periodSummary(maxAgeDays)}</span>
+          {filter && (
+            <button
+              onClick={() => hunt.mutate(filter)}
+              disabled={hunt.isPending}
+              className="ml-1 text-fg underline decoration-mute underline-offset-2 hover:decoration-fg disabled:opacity-40"
+            >
+              Caçar novamente
+            </button>
+          )}
           {maxAgeDays === 60 && (
             <button
               onClick={() => setPreset("180")}
@@ -196,16 +205,23 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
                   ? `Nenhum vídeo viral salvo para "${filter}" nos ${periodSummary(maxAgeDays)}.`
                   : `Digite um nicho e clique em Caçar para encontrar vídeos virais (${periodSummary(maxAgeDays)}).`}
               </p>
-              {maxAgeDays > 0 && (
-                <div className="flex flex-wrap justify-center gap-2">
-                  <Button onClick={() => setPreset(maxAgeDays < 180 ? "180" : "365")}>
-                    Ampliar para {maxAgeDays < 180 ? "6 meses" : "1 ano"}
+              <div className="flex flex-wrap justify-center gap-2">
+                {filter && (
+                  <Button variant="primary" busy={hunt.isPending} onClick={() => hunt.mutate(filter)}>
+                    <Radar size={14} /> Caçar agora neste nicho
                   </Button>
-                  <Button variant="ghost" onClick={() => setPreset("0")}>
-                    Qualquer período
-                  </Button>
-                </div>
-              )}
+                )}
+                {maxAgeDays > 0 && (
+                  <>
+                    <Button onClick={() => setPreset(maxAgeDays < 180 ? "180" : "365")}>
+                      Ampliar para {maxAgeDays < 180 ? "6 meses" : "1 ano"}
+                    </Button>
+                    <Button variant="ghost" onClick={() => setPreset("0")}>
+                      Qualquer período
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
           </Empty>
         )}

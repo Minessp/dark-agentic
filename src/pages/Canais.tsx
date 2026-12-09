@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, ExternalLink, Eye, EyeOff, FolderOpen, Pencil, Plus, Trash2, Undo2 } from "lucide-react";
@@ -95,6 +96,20 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
   const [niche, setNiche] = useState("");
   const [lang, setLang] = useState(id.language ?? "pt-BR");
   const [stamp, setStamp] = useState(Date.now());
+  useEffect(() => {
+    let dead = false;
+    let unsub: (() => void) | undefined;
+    void listen<number>("channels", ({ payload }) => {
+      if (!dead && (payload === ch.id || payload === 0)) setStamp(Date.now());
+    }).then((fn) => {
+      if (dead) fn();
+      else unsub = fn;
+    });
+    return () => {
+      dead = true;
+      unsub?.();
+    };
+  }, [ch.id]);
   const [editingId, setEditingId] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [draftHandle, setDraftHandle] = useState("");

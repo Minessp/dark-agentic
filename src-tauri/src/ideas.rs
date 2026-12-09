@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Default time window for recommended viral videos: 2 months (60 days).
 pub const DEFAULT_MAX_AGE_DAYS: u32 = 60;
@@ -127,35 +127,150 @@ fn youtube_search_url(niche: &str, sp: &str) -> String {
         .to_string()
 }
 
+const STOP_WORDS: &[&str] = &[
+    "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "para", "por", "com", "sobre", "um", "uma", "o", "a", "os", "as",
+    "the", "of", "and", "in", "on", "to", "for", "with", "about", "a", "an",
+    "y", "en", "el", "la", "los", "las", "del", "con", "sobre",
+];
+
+const GENRE_MODIFIERS: &[&str] = &[
+    "curiosidades", "curiosidade", "misterios", "mistérios", "misterio", "mistério", "fatos", "historia", "história",
+    "documentario", "documentário", "explicado", "noticias", "notícias", "dicas", "segredos", "teorias", "shorts",
+    "facts", "mystery", "mysteries", "explained", "stories", "news", "tips", "secrets", "documentary",
+];
+
+/// Splits a multi-keyword niche into focused YouTube search queries so YouTube's strict AND
+/// matching does not starve results when the user enters several topics at once
+/// (e.g. `"ciencia espaco universo corpo humano curiosidades"` or `"ciência, espaço, universo"`).
+pub fn expand_niche_queries(niche: &str) -> Vec<String> {
+    let trimmed = niche.trim();
+    if trimmed.is_empty() {
+        return vec![];
+    }
+
+    let mut out: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |q: String| {
+        let clean: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = clean.to_ascii_lowercase();
+        if !clean.is_empty() && seen.insert(key) {
+            out.push(clean);
+        }
+    };
+
+    // 1. Explicit list separators: commas, semicolons, pipes, or slashes.
+    let explicit: Vec<&str> = trimmed
+        .split([',', ';', '|', '/'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if explicit.len() >= 2 {
+        for part in explicit.into_iter().take(6) {
+            push(part.to_owned());
+        }
+        return out;
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|w| !STOP_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+        .collect();
+
+    // Short queries (1-3 meaningful words) work well directly on YouTube.
+    if tokens.len() <= 3 {
+        push(trimmed.to_owned());
+        return out;
+    }
+
+    // 2. Multi-keyword query (4+ words): keep full query plus focused sub-queries.
+    push(trimmed.to_owned());
+
+    let last_is_modifier = tokens
+        .last()
+        .is_some_and(|w| GENRE_MODIFIERS.contains(&w.to_ascii_lowercase().as_str()));
+    let first_is_modifier = !last_is_modifier
+        && tokens
+            .first()
+            .is_some_and(|w| GENRE_MODIFIERS.contains(&w.to_ascii_lowercase().as_str()));
+
+    if last_is_modifier || first_is_modifier {
+        let (modifier, topics) = if last_is_modifier {
+            (tokens[tokens.len() - 1], &tokens[..tokens.len() - 1])
+        } else {
+            (tokens[0], &tokens[1..])
+        };
+        if topics.len() <= 3 {
+            for t in topics {
+                push(format!("{t} {modifier}"));
+            }
+        } else {
+            // Pair the first topics individually with the modifier and keep the tail pair together
+            // (e.g. "corpo humano curiosidades") while capping total queries at 5.
+            let split = topics.len().saturating_sub(2).min(3);
+            for t in &topics[..split] {
+                push(format!("{t} {modifier}"));
+            }
+            push(format!("{} {modifier}", topics[split..].join(" ")));
+        }
+    } else {
+        // Group consecutive tokens into 2-word sub-queries; if odd count, overlap the last pair.
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            push(format!("{} {}", tokens[i], tokens[i + 1]));
+            i += 2;
+        }
+        if tokens.len() % 2 == 1 {
+            let n = tokens.len();
+            push(format!("{} {}", tokens[n - 2], tokens[n - 1]));
+        }
+    }
+
+    out.truncate(5);
+    out
+}
+
 /// Fetches candidate videos from YouTube tailored to the requested recency window.
+/// Multi-keyword niches are automatically expanded into focused sub-queries and merged.
 async fn fetch_candidates(niche: &str, count: u32, max_age: Option<u32>) -> Result<Vec<Value>, String> {
-    let per_query = count.clamp(15, 40);
+    let queries = expand_niche_queries(niche);
+    let multi = queries.len() > 1;
+    let per_query = if multi { count.clamp(12, 20) } else { count.clamp(15, 40) };
     let range = format!("1:{per_query}");
 
-    let urls: Vec<String> = match max_age {
-        Some(1..=7) => vec![youtube_search_url(niche, SP_WEEK_RELEVANCE), youtube_search_url(niche, SP_WEEK_VIEWS)],
-        Some(8..=31) => vec![youtube_search_url(niche, SP_MONTH_RELEVANCE), youtube_search_url(niche, SP_MONTH_VIEWS)],
-        Some(32..=365) => vec![
-            youtube_search_url(niche, SP_MONTH_RELEVANCE),
-            youtube_search_url(niche, SP_MONTH_VIEWS),
-            youtube_search_url(niche, SP_YEAR_RELEVANCE),
-        ],
-        _ => vec![youtube_search_url(niche, SP_YEAR_VIEWS)],
-    };
+    let mut urls: Vec<String> = Vec::new();
+    for (idx, q) in queries.iter().enumerate() {
+        let sps: &[&str] = match max_age {
+            Some(1..=7) => &[SP_WEEK_VIEWS, SP_WEEK_RELEVANCE],
+            Some(8..=31) => &[SP_MONTH_VIEWS, SP_MONTH_RELEVANCE],
+            Some(32..=365) => {
+                if multi && idx > 0 {
+                    &[SP_MONTH_VIEWS, SP_YEAR_VIEWS]
+                } else {
+                    &[SP_MONTH_VIEWS, SP_MONTH_RELEVANCE, SP_YEAR_RELEVANCE]
+                }
+            }
+            _ => &[SP_YEAR_VIEWS],
+        };
+        for sp in sps {
+            urls.push(youtube_search_url(q, sp));
+        }
+    }
 
     let mut seen = HashSet::new();
     let mut found = Vec::new();
-    let results = futures::future::join_all(urls.iter().map(|u| {
-        let range = range.as_str();
-        async move { ytdlp(&[u.as_str(), "-I", range]).await }
-    }))
-    .await;
-    for res in results {
-        if let Ok(items) = res {
-            for item in items {
-                if let Some(id) = item["id"].as_str() {
-                    if seen.insert(id.to_owned()) {
-                        found.push(item);
+    for batch in urls.chunks(6) {
+        let results = futures::future::join_all(batch.iter().map(|u| {
+            let range = range.as_str();
+            async move { ytdlp(&[u.as_str(), "-I", range]).await }
+        }))
+        .await;
+        for res in results {
+            if let Ok(items) = res {
+                for item in items {
+                    if let Some(id) = item["id"].as_str() {
+                        if seen.insert(id.to_owned()) {
+                            found.push(item);
+                        }
                     }
                 }
             }
@@ -164,11 +279,15 @@ async fn fetch_candidates(niche: &str, count: u32, max_age: Option<u32>) -> Resu
 
     // For all-time / >1 year searches, or if filtered URL searches yielded nothing, also query ytsearch.
     if max_age.is_none_or(|d| d > 365) || found.is_empty() {
-        let query = format!("ytsearch{}:{niche}", count.clamp(15, 60));
-        for item in ytdlp(&[&query]).await? {
-            if let Some(id) = item["id"].as_str() {
-                if seen.insert(id.to_owned()) {
-                    found.push(item);
+        for q in queries.iter().take(3) {
+            let query = format!("ytsearch{}:{q}", if multi { 15 } else { count.clamp(15, 60) });
+            if let Ok(items) = ytdlp(&[&query]).await {
+                for item in items {
+                    if let Some(id) = item["id"].as_str() {
+                        if seen.insert(id.to_owned()) {
+                            found.push(item);
+                        }
+                    }
                 }
             }
         }
@@ -276,6 +395,7 @@ pub async fn hunt_ideas(
         ));
     }
 
+    let _ = app.emit("ideas", &niche);
     list_ideas(app.state::<Db>(), Some(niche), max_age_days, min_views)
 }
 
@@ -377,6 +497,49 @@ mod tests {
         assert!(!is_viral(400, Some(3.2), DEFAULT_MIN_VIEWS));
         assert!(!is_viral(4_000, Some(0.9), DEFAULT_MIN_VIEWS));
         assert!(!is_viral(4_000, None, DEFAULT_MIN_VIEWS));
+    }
+
+    #[test]
+    fn expands_multi_keyword_niches_into_focused_subqueries() {
+        assert_eq!(expand_niche_queries("ciencia"), vec!["ciencia"]);
+        assert_eq!(expand_niche_queries("mistérios do espaço"), vec!["mistérios do espaço"]);
+
+        let multi = expand_niche_queries("ciencia espaco universo corpo humano curiosidades");
+        assert_eq!(
+            multi,
+            vec![
+                "ciencia espaco universo corpo humano curiosidades",
+                "ciencia curiosidades",
+                "espaco curiosidades",
+                "universo curiosidades",
+                "corpo humano curiosidades",
+            ]
+        );
+
+        let geo = expand_niche_queries("geopolitica mapas fronteiras curiosidades");
+        assert_eq!(
+            geo,
+            vec![
+                "geopolitica mapas fronteiras curiosidades",
+                "geopolitica curiosidades",
+                "mapas curiosidades",
+                "fronteiras curiosidades",
+            ]
+        );
+
+        let comma = expand_niche_queries("ciência, espaço, corpo humano");
+        assert_eq!(comma, vec!["ciência", "espaço", "corpo humano"]);
+
+        let plain = expand_niche_queries("financas investimentos bolsa cripto renda");
+        assert_eq!(
+            plain,
+            vec![
+                "financas investimentos bolsa cripto renda",
+                "financas investimentos",
+                "bolsa cripto",
+                "cripto renda",
+            ]
+        );
     }
 
     #[test]

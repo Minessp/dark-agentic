@@ -65,18 +65,21 @@ pub fn set_status(app: &AppHandle, id: i64, status: &str, progress: &str) {
         "UPDATE videos SET status = ?1, progress = ?2, error = NULL, updated_at = datetime('now') WHERE id = ?3",
         params![status, progress, id],
     );
+    let _ = app.emit("video_progress", json!({ "id": id, "status": status, "progress": progress, "error": Value::Null }));
     let _ = app.emit("videos", id);
 }
 
 pub fn set_progress(app: &AppHandle, id: i64, progress: &str) {
     let db = app.state::<Db>();
     let _ = db.0.lock().unwrap().execute("UPDATE videos SET progress = ?1 WHERE id = ?2", params![progress, id]);
+    let _ = app.emit("video_progress", json!({ "id": id, "progress": progress }));
     let _ = app.emit("videos", id);
 }
 
 fn fail(app: &AppHandle, id: i64, err: &str) {
     let db = app.state::<Db>();
     let _ = db.0.lock().unwrap().execute("UPDATE videos SET status = 'failed', error = ?1, progress = '' WHERE id = ?2", params![err, id]);
+    let _ = app.emit("video_progress", json!({ "id": id, "status": "failed", "progress": "", "error": err }));
     let _ = app.emit("videos", id);
 }
 
@@ -165,6 +168,7 @@ async fn step_script(app: &AppHandle, j: &Job) -> Result<Script, String> {
             params![serde_json::to_string(&s).unwrap(), s.title, s.description, serde_json::to_string(&s.tags).unwrap(), j.id],
         )
         .map_err(|e| e.to_string())?;
+    let _ = app.emit("videos", j.id);
     Ok(s)
 }
 
@@ -259,7 +263,13 @@ async fn step_render(app: &AppHandle, j: &Job) -> Result<(), String> {
     }
     std::fs::write(j.dir.join("subs.ass"), render::ass(&words, &frame, j.short || j.mold.style == "legendado")).map_err(|e| e.to_string())?;
     set_progress(app, j.id, "Finalizando vídeo (legendas + áudio)…");
-    render::finish(&j.dir, &shots, "narration.m4a", "subs.ass", "final.mp4").await?;
+    let total_secs: f64 = plan.iter().map(|(_, d)| *d).sum();
+    let app_p = app.clone();
+    let vid = j.id;
+    render::finish(&j.dir, &shots, "narration.m4a", "subs.ass", "final.mp4", total_secs, move |pct| {
+        set_progress(&app_p, vid, &format!("Finalizando vídeo (legendas + áudio) · {pct}%"));
+    })
+    .await?;
     for s in shots {
         let _ = std::fs::remove_file(j.dir.join(s)); // intermediate shots are large
     }
@@ -386,12 +396,13 @@ pub fn list_videos(app: AppHandle, db: State<Db>) -> Result<Vec<Video>, String> 
 }
 
 #[tauri::command]
-pub fn update_video_meta(db: State<Db>, id: i64, title: String, description: String, tags: Vec<String>) -> Result<(), String> {
+pub fn update_video_meta(app: AppHandle, db: State<Db>, id: i64, title: String, description: String, tags: Vec<String>) -> Result<(), String> {
     db.0.lock()
         .unwrap()
         .execute("UPDATE videos SET title = ?1, description = ?2, tags = ?3 WHERE id = ?4", params![title, description, serde_json::to_string(&tags).unwrap(), id])
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("videos", id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -402,6 +413,8 @@ pub fn delete_video(app: AppHandle, db: State<Db>, id: i64) -> Result<(), String
     }
     db.0.lock().unwrap().execute("DELETE FROM videos WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(data_dir(&app).join("videos").join(id.to_string()));
+    let _ = app.emit("videos", id);
+    let _ = app.emit("dashboard", id);
     Ok(())
 }
 

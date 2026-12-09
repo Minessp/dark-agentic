@@ -10,17 +10,17 @@ import {
   ChevronRight,
   FileText,
   History,
-  ListPlus,
   Loader2,
   MessageSquare,
   Minimize2,
   Paperclip,
   Plus,
+  Slash,
   Square,
   Trash2,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { ModelPicker, PROVIDER_LABEL, type Provider } from "../ModelPicker";
 import { fileUrl } from "../ui";
 
@@ -31,6 +31,7 @@ type ChatRow = {
   model: string | null;
   updated_at: string;
   running: boolean;
+  running_count: number;
   context_tokens: number;
   has_session: boolean;
 };
@@ -48,6 +49,14 @@ type Msg = {
   files: string[];
   error: string | null;
   queued: boolean;
+  running: boolean;
+};
+type SlashCommand = {
+  name: string;
+  description: string;
+  hint?: string | null;
+  category: string;
+  immediate: boolean;
 };
 type ChatEvent =
   | { type: "delta" | "final" | "thinking" | "error" | "session"; data: string }
@@ -105,6 +114,9 @@ export default function Chat() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const chat = chats.data?.find((c) => c.id === current);
   const running = !!chat?.running;
+  const runningCount = chat?.running_count ?? (running ? 1 : 0);
+  const [provider, model] = chat ? [chat.provider, chat.model ?? ""] : (draft.split("|") as [Provider, string]);
+
   const msgs = useQuery({
     queryKey: msgsKey(current),
     queryFn: () => invoke<Msg[]>("chat_messages", { id: current }),
@@ -112,13 +124,60 @@ export default function Chat() {
     refetchInterval: running ? 2000 : false,
   });
 
+  const slashCommands = useQuery({
+    queryKey: ["slash-commands", provider],
+    queryFn: () => invoke<SlashCommand[]>("chat_slash_commands", { provider }),
+    staleTime: 60_000,
+  });
+
   const [input, setInput] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [pasteError, setPasteError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [pasting, setPasting] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const scrollBoxRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const slashListRef = useRef<HTMLDivElement>(null);
+
+  const slashMatch = input.match(/^\/([^\s\n]*)$/);
+  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
+  const slashOpen = slashQuery !== null && slashDismissed !== input;
+
+  const filteredSlash = useMemo(() => {
+    if (slashQuery === null) return [];
+    const all = slashCommands.data ?? [];
+    if (!slashQuery) return all.slice(0, 60);
+    const ranked: { cmd: SlashCommand; score: number; idx: number }[] = [];
+    all.forEach((cmd, idx) => {
+      const name = cmd.name.toLowerCase();
+      const desc = cmd.description.toLowerCase();
+      const cat = cmd.category.toLowerCase();
+      let score = -1;
+      if (name === slashQuery) score = 0;
+      else if (name.startsWith(slashQuery)) score = 1;
+      else if (name.includes(slashQuery)) score = 2;
+      else if (desc.includes(slashQuery) || cat.includes(slashQuery)) score = 3;
+      if (score >= 0) ranked.push({ cmd, score, idx });
+    });
+    ranked.sort((a, b) => a.score - b.score || a.idx - b.idx);
+    return ranked.slice(0, 60).map((r) => r.cmd);
+  }, [slashCommands.data, slashQuery]);
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [slashQuery]);
+
+  useEffect(() => {
+    if (!slashOpen) return;
+    const activeEl = slashListRef.current?.querySelector<HTMLElement>(`[data-slash-idx="${slashIdx}"]`);
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [slashOpen, slashIdx]);
 
   useEffect(() => localStorage.setItem("chat.current", String(current ?? "")), [current]);
   useEffect(() => localStorage.setItem("chat.model", draft), [draft]);
@@ -127,8 +186,12 @@ export default function Chat() {
     if (chats.isSuccess && !chats.isFetching && current != null && !chat) setCurrent(null);
   }, [chats.isSuccess, chats.isFetching, current, chat]);
   useEffect(() => {
+    stickToBottomRef.current = true;
     bottom.current?.scrollIntoView({ block: "end" });
-  }, [msgs.data, current]);
+  }, [current]);
+  useEffect(() => {
+    if (stickToBottomRef.current) bottom.current?.scrollIntoView({ block: "end" });
+  }, [msgs.data]);
   useEffect(() => {
     if (!historyOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -277,10 +340,58 @@ export default function Chat() {
     void savePastedImages(images);
   }
 
+  function pickSlash(cmd: SlashCommand, forceInsert = false) {
+    setSlashDismissed(null);
+    if (!forceInsert && cmd.immediate) {
+      void send(`/${cmd.name}`);
+      return;
+    }
+    setInput(`/${cmd.name} `);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
   async function send(rawText?: string) {
     const typed = (rawText ?? input).trim();
     const sending = rawText !== undefined ? [] : files;
     if (!typed && sending.length === 0) return;
+
+    // Handle local app-level slash commands immediately without creating an AI turn.
+    if (sending.length === 0 && typed.startsWith("/")) {
+      const cmdToken = typed.split(/\s+/, 1)[0].toLowerCase();
+      if (cmdToken === "/nova" || cmdToken === "/new" || cmdToken === "/clear") {
+        setCurrent(null);
+        setInput("");
+        setFiles([]);
+        setPasteError(null);
+        setNotice(null);
+        return;
+      }
+      if (cmdToken === "/compact" || cmdToken === "/compactar") {
+        setInput("");
+        if (!chat) {
+          setNotice("Nenhuma conversa ativa para compactar.");
+          return;
+        }
+        if (running) {
+          setNotice("Pare as respostas em andamento antes de compactar a conversa.");
+          return;
+        }
+        setNotice(null);
+        await compact();
+        return;
+      }
+      if (cmdToken === "/parar" || cmdToken === "/stop") {
+        setInput("");
+        if (current != null && running) {
+          setNotice(null);
+          await invoke("chat_stop", { id: current });
+        } else {
+          setNotice("Nenhuma resposta em andamento nesta conversa.");
+        }
+        return;
+      }
+    }
+
     const text =
       typed ||
       (sending.length === 1 && isImagePath(sending[0])
@@ -301,6 +412,7 @@ export default function Chat() {
           model: m || null,
           updated_at: new Date().toISOString(),
           running: true,
+          running_count: 1,
           context_tokens: 0,
           has_session: false,
         },
@@ -311,6 +423,9 @@ export default function Chat() {
     setInput("");
     setFiles([]);
     setPasteError(null);
+    setNotice(null);
+    setSlashDismissed(null);
+    stickToBottomRef.current = true;
     await invoke("chat_send", { id, message: text, files: sending });
     void qc.refetchQueries({ queryKey: ["chats"] }, { cancelRefetch: true });
     void qc.refetchQueries({ queryKey: msgsKey(id) }, { cancelRefetch: true });
@@ -334,10 +449,8 @@ export default function Chat() {
     }
   }
 
-  const [provider, model] = chat ? [chat.provider, chat.model ?? ""] : (draft.split("|") as [Provider, string]);
   const heavyContext = (chat?.context_tokens ?? 0) >= 100_000;
   const list = msgs.data ?? [];
-  const lastAi = [...list].reverse().find((m) => m.role === "ai");
 
   const sidebarContent = (
     <>
@@ -378,7 +491,10 @@ export default function Chat() {
               <span className="truncate font-mono text-[10.5px] text-mute">{PROVIDER_LABEL[c.provider]}</span>
             </button>
             {c.running ? (
-              <Loader2 size={13} className="shrink-0 animate-spin text-ember" aria-label="Respondendo" />
+              <span className="inline-flex shrink-0 items-center gap-1 text-ember" aria-label="Respondendo">
+                {c.running_count > 1 && <span className="font-mono text-[10px] font-medium tabular-nums">{c.running_count}</span>}
+                <Loader2 size={13} className="animate-spin" />
+              </span>
             ) : (
               <button
                 onClick={() => remove(c)}
@@ -435,7 +551,11 @@ export default function Chat() {
               } else setDraft(`${p}|${m}`);
             }}
           />
-          {running && <span className="text-[11px] text-mute">Pare a resposta para trocar o modelo</span>}
+          {running && (
+            <span className="text-[11px] text-mute">
+              {runningCount > 1 ? `${runningCount} respostas em paralelo · ` : ""}Pare para trocar o modelo
+            </span>
+          )}
           {chat && (chat.has_session || chat.context_tokens > 0) && (
             <div className="ml-auto flex items-center gap-2">
               {chat.context_tokens > 0 && (
@@ -465,7 +585,15 @@ export default function Chat() {
           )}
         </header>
 
-        <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
+        <div
+          ref={scrollBoxRef}
+          onScroll={() => {
+            const el = scrollBoxRef.current;
+            if (!el) return;
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          }}
+          className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6"
+        >
           <div className="mx-auto flex max-w-3xl flex-col gap-5">
             {list.length === 0 && (
               <div className="mt-8 flex flex-col items-center gap-4 sm:mt-16">
@@ -520,8 +648,8 @@ export default function Chat() {
                 <div key={m.id} className="flex min-w-0 flex-col gap-2">
                   <ActivityPanel
                     msg={m}
-                    live={running && m.id === lastAi?.id}
-                    onStop={() => current != null && void invoke("chat_stop", { id: current })}
+                    live={m.running}
+                    onStop={() => current != null && void invoke("chat_stop", { id: current, aiId: m.id })}
                   />
                   {m.text && <Markdown text={m.text} />}
                   {m.error === "Interrompido" ? (
@@ -541,61 +669,187 @@ export default function Chat() {
         </div>
 
         <div className="px-4 pb-4 sm:px-6 sm:pb-5">
-          <div className="mx-auto max-w-3xl rounded-xl border border-line bg-panel p-2 transition-colors focus-within:border-ember/50">
-            {(files.length > 0 || pasting) && (
-              <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
-                {files.map((f) => (
-                  <FileChip key={f} path={f} onRemove={() => setFiles(files.filter((x) => x !== f))} />
-                ))}
-                {pasting && (
-                  <span className="inline-flex items-center gap-1.5 rounded-md bg-raised px-2 py-1 text-[12px] text-mute">
-                    <Loader2 size={12} className="animate-spin text-ember" /> Colando imagem…
-                  </span>
-                )}
+          <div className="relative mx-auto max-w-3xl">
+            {slashOpen && (
+              <div
+                role="listbox"
+                aria-label="Comandos slash"
+                className="absolute right-0 bottom-full left-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-panel shadow-2xl"
+              >
+                <div ref={slashListRef} className="max-h-64 overflow-y-auto p-1.5">
+                  {filteredSlash.length > 0 ? (
+                    filteredSlash.map((cmd, idx) => {
+                      const active = idx === slashIdx;
+                      return (
+                        <button
+                          key={`${cmd.category}-${cmd.name}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-slash-idx={idx}
+                          onMouseEnter={() => setSlashIdx(idx)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            pickSlash(cmd);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            active ? "bg-raised text-fg" : "text-fg/85 hover:bg-raised/60"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[13px] font-medium text-fg">/{cmd.name}</span>
+                              {cmd.hint && <span className="truncate font-mono text-[11.5px] text-mute">{cmd.hint}</span>}
+                            </div>
+                            <p className="truncate text-[12px] text-mute">{cmd.description}</p>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                              cmd.category === "Dark Hub"
+                                ? "bg-ember/15 text-ember"
+                                : cmd.category === "CLI"
+                                  ? "bg-ink text-fg/80 ring-1 ring-line"
+                                  : "bg-ink text-mute"
+                            }`}
+                          >
+                            {cmd.category}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="px-3 py-2.5 text-[12.5px] text-mute">
+                      Nenhum comando encontrado — pressione <kbd className="rounded bg-raised px-1 py-0.5 font-mono text-[11px] text-fg">Enter</kbd> para enviar <span className="font-mono text-fg">{input}</span> direto ao agente.
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center justify-between border-t border-line bg-ink/50 px-3 py-1.5 font-mono text-[10.5px] text-mute">
+                  <span>↑↓ navegar · Tab completar · Enter usar · Esc fechar</span>
+                  {slashCommands.data && <span>{filteredSlash.length} comandos</span>}
+                </div>
               </div>
             )}
-            {pasteError && <p className="mb-1.5 px-2 text-[12px] text-danger">{pasteError}</p>}
-            <div className="flex items-end gap-2">
-              <button onClick={attach} aria-label="Anexar arquivos" className="grid size-8 shrink-0 place-items-center rounded-lg text-mute hover:bg-raised hover:text-fg">
-                <Paperclip size={16} />
-              </button>
-              <textarea
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onPaste={handlePaste}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-                rows={Math.min(8, input.split("\n").length)}
-                placeholder={
-                  running
-                    ? "A IA está trabalhando. O que você escrever entra na fila e ela lê em seguida."
-                    : "Pergunte, cole imagens (Ctrl+V) ou arraste arquivos…"
-                }
-                className="min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-[14px] text-fg outline-none placeholder:text-mute/85"
-              />
-              {running && (
-                <button
-                  onClick={() => invoke("chat_stop", { id: current })}
-                  aria-label="Parar resposta"
-                  title="Parar resposta"
-                  className="ui-press grid size-8 shrink-0 place-items-center rounded-lg border border-line text-fg hover:bg-raised"
-                >
-                  <Square size={13} fill="currentColor" />
-                </button>
+
+            <div className="rounded-xl border border-line bg-panel p-2 transition-colors focus-within:border-ember/50">
+              {(files.length > 0 || pasting) && (
+                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
+                  {files.map((f) => (
+                    <FileChip key={f} path={f} onRemove={() => setFiles(files.filter((x) => x !== f))} />
+                  ))}
+                  {pasting && (
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-raised px-2 py-1 text-[12px] text-mute">
+                      <Loader2 size={12} className="animate-spin text-ember" /> Colando imagem…
+                    </span>
+                  )}
+                </div>
               )}
-              <button
-                onClick={() => void send()}
-                disabled={(!input.trim() && files.length === 0) || pasting}
-                aria-label={running ? "Adicionar à fila" : "Enviar"}
-                title={running ? "Adicionar à fila" : "Enviar"}
-                className="ui-press grid size-8 shrink-0 place-items-center rounded-lg bg-fg text-ink hover:bg-white disabled:opacity-30"
-              >
-                {running ? <ListPlus size={16} /> : <ArrowUp size={16} strokeWidth={2.5} />}
-              </button>
+              {pasteError && <p className="mb-1.5 px-2 text-[12px] text-danger">{pasteError}</p>}
+              {notice && (
+                <div className="mb-1.5 flex items-center justify-between gap-2 rounded-md bg-raised/70 px-2.5 py-1 text-[12px] text-mute">
+                  <span>{notice}</span>
+                  <button type="button" onClick={() => setNotice(null)} aria-label="Fechar aviso" className="hover:text-fg">
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+              <div className="flex items-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={attach}
+                  aria-label="Anexar arquivos"
+                  title="Anexar arquivos"
+                  className="grid size-8 shrink-0 place-items-center rounded-lg text-mute hover:bg-raised hover:text-fg"
+                >
+                  <Paperclip size={16} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlashDismissed(null);
+                    setInput((cur) => (cur.startsWith("/") ? cur : "/"));
+                    window.requestAnimationFrame(() => inputRef.current?.focus());
+                  }}
+                  aria-label="Comandos slash"
+                  title="Abrir comandos (/)"
+                  className={`grid size-8 shrink-0 place-items-center rounded-lg hover:bg-raised hover:text-fg ${
+                    slashOpen ? "bg-raised text-ember" : "text-mute"
+                  }`}
+                >
+                  <Slash size={15} />
+                </button>
+                <textarea
+                  ref={inputRef}
+                  value={input}
+                  onChange={(e) => {
+                    setInput(e.target.value);
+                    if (slashDismissed !== null) setSlashDismissed(null);
+                  }}
+                  onPaste={handlePaste}
+                  onKeyDown={(e) => {
+                    if (slashOpen) {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setSlashDismissed(input);
+                        return;
+                      }
+                      if (filteredSlash.length > 0) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setSlashIdx((i) => (i + 1) % filteredSlash.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setSlashIdx((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
+                          return;
+                        }
+                        if (e.key === "Tab") {
+                          e.preventDefault();
+                          pickSlash(filteredSlash[slashIdx] ?? filteredSlash[0], true);
+                          return;
+                        }
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          pickSlash(filteredSlash[slashIdx] ?? filteredSlash[0]);
+                          return;
+                        }
+                      }
+                    }
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void send();
+                    }
+                  }}
+                  rows={Math.min(8, input.split("\n").length)}
+                  placeholder={
+                    running
+                      ? "A IA está trabalhando — envie outra mensagem para conversar em paralelo ou digite / para comandos…"
+                      : "Pergunte, digite / para comandos, cole imagens (Ctrl+V) ou arraste arquivos…"
+                  }
+                  className="min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-[14px] text-fg outline-none placeholder:text-mute/85"
+                />
+                {running && (
+                  <button
+                    type="button"
+                    onClick={() => invoke("chat_stop", { id: current })}
+                    aria-label={runningCount > 1 ? "Parar todas as respostas" : "Parar resposta"}
+                    title={runningCount > 1 ? "Parar todas as respostas em andamento" : "Parar resposta"}
+                    className="ui-press grid size-8 shrink-0 place-items-center rounded-lg border border-line text-fg hover:bg-raised"
+                  >
+                    <Square size={13} fill="currentColor" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void send()}
+                  disabled={(!input.trim() && files.length === 0) || pasting}
+                  aria-label={running ? "Enviar em paralelo" : "Enviar"}
+                  title={running ? "Enviar agora em paralelo" : "Enviar"}
+                  className="ui-press grid size-8 shrink-0 place-items-center rounded-lg bg-fg text-ink hover:bg-white disabled:opacity-30"
+                >
+                  <ArrowUp size={16} strokeWidth={2.5} />
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -654,29 +908,43 @@ function ActivityPanel({ msg, live, onStop }: { msg: Msg; live: boolean; onStop:
 
   return (
     <div className={`max-w-[68ch] rounded-lg border bg-panel ${stalled ? "border-ember/60" : "border-line"}`}>
-      <button
-        type="button"
-        onClick={() => hasDetails && setUserToggled(!expanded)}
-        aria-expanded={hasDetails ? expanded : undefined}
-        className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] ${
-          hasDetails ? "cursor-pointer hover:bg-raised/40" : "cursor-default"
-        }`}
-      >
-        {live ? (
-          <Loader2 size={13} className="shrink-0 animate-spin text-ember" />
-        ) : (
-          <Check size={13} strokeWidth={2.5} className="shrink-0 text-success" />
+      <div className="flex items-center">
+        <button
+          type="button"
+          onClick={() => hasDetails && setUserToggled(!expanded)}
+          aria-expanded={hasDetails ? expanded : undefined}
+          className={`flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-[12.5px] ${
+            hasDetails ? "cursor-pointer hover:bg-raised/40" : "cursor-default"
+          }`}
+        >
+          {live ? (
+            <Loader2 size={13} className="shrink-0 animate-spin text-ember" />
+          ) : (
+            <Check size={13} strokeWidth={2.5} className="shrink-0 text-success" />
+          )}
+          <span className={`min-w-0 flex-1 truncate ${live ? "font-medium text-fg" : "text-mute"}`}>
+            {live ? liveLabel : doneSummary}
+          </span>
+          {elapsedSec != null && (
+            <span className="shrink-0 font-mono text-[11px] text-mute tabular-nums">{formatElapsed(elapsedSec)}</span>
+          )}
+          {hasDetails && (
+            <span className="shrink-0 text-mute">{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+          )}
+        </button>
+        {live && (
+          <button
+            type="button"
+            onClick={onStop}
+            aria-label="Parar esta resposta"
+            title="Parar esta resposta"
+            className="ui-press mr-2 inline-flex shrink-0 items-center gap-1 rounded border border-line px-2 py-1 text-[11px] text-mute hover:bg-raised hover:text-fg"
+          >
+            <Square size={9} fill="currentColor" />
+            Parar
+          </button>
         )}
-        <span className={`min-w-0 flex-1 truncate ${live ? "font-medium text-fg" : "text-mute"}`}>
-          {live ? liveLabel : doneSummary}
-        </span>
-        {elapsedSec != null && (
-          <span className="shrink-0 font-mono text-[11px] text-mute tabular-nums">{formatElapsed(elapsedSec)}</span>
-        )}
-        {hasDetails && (
-          <span className="shrink-0 text-mute">{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
-        )}
-      </button>
+      </div>
 
       {expanded && hasDetails && (
         <div className="space-y-2 border-t border-line px-3 py-2.5">
@@ -725,7 +993,7 @@ function ActivityPanel({ msg, live, onStop }: { msg: Msg; live: boolean; onStop:
 
           {stalled && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-ember/40 bg-ember/10 px-2.5 py-2 text-[12px] text-fg">
-              <span>Sem retorno do agente há {formatElapsed(idleSec)}. Pode estar travado ou numa tarefa longa.</span>
+              <span>Sem retorno do agente há {formatElapsed(idleSec)}. Pode estar numa etapa longa — você pode perguntar em paralelo ou parar este turno.</span>
               <button
                 type="button"
                 onClick={onStop}

@@ -31,8 +31,10 @@ pub fn publish_video(app: AppHandle, video_id: i64, publish_at: Option<String>) 
     tauri::async_runtime::spawn(async move {
         let _turn = UPLOADER.lock().await;
         if let Err(e) = upload(&app, video_id, channel_id, format == "short", publish_at).await {
+            let msg = format!("Upload: {e}");
             let db = app.state::<Db>();
-            let _ = db.0.lock().unwrap().execute("UPDATE videos SET error = ?1, progress = '' WHERE id = ?2", params![format!("Upload: {e}"), video_id]);
+            let _ = db.0.lock().unwrap().execute("UPDATE videos SET error = ?1, progress = '' WHERE id = ?2", params![msg, video_id]);
+            let _ = app.emit("video_progress", json!({ "id": video_id, "progress": "", "error": msg }));
             let _ = app.emit("videos", video_id);
         }
     });
@@ -79,15 +81,18 @@ async fn upload(app: &AppHandle, id: i64, channel_id: i64, short: bool, publish_
         }
     }
     let new_status = if publish_at.is_some() { "scheduled" } else { "published" };
+    let note_opt = (!note.is_empty()).then_some(note);
     let db = app.state::<Db>();
     db.0.lock()
         .unwrap()
         .execute(
             "UPDATE videos SET status = ?1, youtube_video_id = ?2, publish_at = ?3, progress = '', error = ?4, updated_at = datetime('now') WHERE id = ?5",
-            params![new_status, yt_id, publish_at, (!note.is_empty()).then_some(note), id],
+            params![new_status, yt_id, publish_at, note_opt.as_deref(), id],
         )
         .map_err(|e| e.to_string())?;
+    let _ = app.emit("video_progress", json!({ "id": id, "status": new_status, "progress": "", "error": note_opt }));
     let _ = app.emit("videos", id);
+    let _ = app.emit("dashboard", id);
     Ok(())
 }
 
@@ -128,6 +133,8 @@ pub async fn sync_analytics(app: AppHandle) -> Result<Vec<String>, String> {
             errors.push(format!("{name}: {e}"));
         }
     }
+    let _ = app.emit("dashboard", 0);
+    let _ = app.emit("channels", 0);
     Ok(errors)
 }
 

@@ -1,7 +1,8 @@
 //! FFmpeg rendering: Ken Burns shots, karaoke ASS captions, final mux.
 use super::tts::Word;
 use crate::tools;
-use std::{path::{Path, PathBuf}, time::Duration};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct Frame {
     pub w: u32,
@@ -34,6 +35,79 @@ async fn ffmpeg(dir: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Parses an FFmpeg `-progress pipe:1` `out_time_us=...` / `out_time_ms=...` line into seconds.
+fn parse_progress_secs(line: &str) -> Option<f64> {
+    let raw = line.trim();
+    if let Some(v) = raw.strip_prefix("out_time_us=").or_else(|| raw.strip_prefix("out_time_ms=")) {
+        let us: i64 = v.trim().parse().ok()?;
+        return (us >= 0).then_some(us as f64 / 1_000_000.0);
+    }
+    None
+}
+
+/// Runs FFmpeg with `-progress pipe:1`, draining stdout and stderr concurrently so pipes never
+/// deadlock on Windows and invoking `on_pct(0..=99)` as encoding advances.
+async fn ffmpeg_with_progress(
+    dir: &Path,
+    args: &[&str],
+    total_secs: f64,
+    mut on_pct: impl FnMut(u8),
+) -> Result<(), String> {
+    let mut child = tools::command(&bin("ffmpeg")?)
+        .args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"])
+        .args(args)
+        .current_dir(dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let mut out_lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut err_lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let mut stderr_tail: Vec<String> = vec![];
+    let mut last_pct: Option<u8> = None;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    while !stdout_done || !stderr_done {
+        tokio::select! {
+            res = out_lines.next_line(), if !stdout_done => match res {
+                Ok(Some(line)) => {
+                    if total_secs > 0.0 {
+                        if let Some(sec) = parse_progress_secs(&line) {
+                            let pct = ((sec / total_secs) * 100.0).floor().clamp(0.0, 99.0) as u8;
+                            if last_pct != Some(pct) && (last_emit.elapsed() >= Duration::from_millis(400) || pct >= last_pct.unwrap_or(0).saturating_add(5)) {
+                                last_pct = Some(pct);
+                                last_emit = Instant::now();
+                                on_pct(pct);
+                            }
+                        }
+                    }
+                }
+                _ => stdout_done = true,
+            },
+            res = err_lines.next_line(), if !stderr_done => match res {
+                Ok(Some(line)) => {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        stderr_tail.push(t.to_owned());
+                        if stderr_tail.len() > 6 {
+                            stderr_tail.remove(0);
+                        }
+                    }
+                }
+                _ => stderr_done = true,
+            },
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("ffmpeg falhou: {}", stderr_tail.into_iter().rev().take(3).collect::<Vec<_>>().join(" | ")))
+    }
+}
+
 pub async fn duration(file: &Path) -> Result<f64, String> {
     let (_, out) = tools::run(&bin("ffprobe")?, &["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &file.to_string_lossy()], Duration::from_secs(30))
         .await
@@ -62,17 +136,27 @@ zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps=30,f
     ffmpeg(dir, &["-loop", "1", "-framerate", "30", "-i", img, "-vf", &vf, "-frames:v", &frames.to_string(), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out]).await
 }
 
-/// Concats shots, burns captions and adds narration in a single encode.
-pub async fn finish(dir: &Path, shots: &[String], audio: &str, ass: &str, out: &str) -> Result<(), String> {
+/// Concats shots, burns captions and adds narration in a single encode, reporting live percentage.
+pub async fn finish(
+    dir: &Path,
+    shots: &[String],
+    audio: &str,
+    ass: &str,
+    out: &str,
+    total_secs: f64,
+    on_pct: impl FnMut(u8),
+) -> Result<(), String> {
     let list: String = shots.iter().map(|s| format!("file '{s}'\n")).collect();
     std::fs::write(dir.join("shots.txt"), list).map_err(|e| e.to_string())?;
-    ffmpeg(
+    ffmpeg_with_progress(
         dir,
         &[
             "-f", "concat", "-safe", "0", "-i", "shots.txt", "-i", audio, "-vf", &format!("subtitles={ass}"),
             "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "copy",
             "-shortest", "-movflags", "+faststart", out,
         ],
+        total_secs,
+        on_pct,
     )
     .await
 }
@@ -125,9 +209,17 @@ mod tests {
         shot(&dir, "img.png", d / 2.0, &f, true, 0.14, "a.mp4").await.unwrap();
         shot(&dir, "img.png", d / 2.0, &f, false, 0.14, "b.mp4").await.unwrap();
         std::fs::write(dir.join("subs.ass"), ass(&words, &f, true)).unwrap();
-        finish(&dir, &["a.mp4".into(), "b.mp4".into()], "narration.m4a", "subs.ass", "final.mp4").await.unwrap();
+        finish(&dir, &["a.mp4".into(), "b.mp4".into()], "narration.m4a", "subs.ass", "final.mp4", d, |_| {}).await.unwrap();
         let total = duration(&dir.join("final.mp4")).await.unwrap();
         assert!((total - d).abs() < 0.5, "final {total}s vs narration {d}s");
+    }
+
+    #[test]
+    fn parses_ffmpeg_progress_microseconds() {
+        assert_eq!(parse_progress_secs("out_time_us=12500000"), Some(12.5));
+        assert_eq!(parse_progress_secs("out_time_ms=5000000"), Some(5.0));
+        assert_eq!(parse_progress_secs("out_time_us=N/A"), None);
+        assert_eq!(parse_progress_secs("frame=42"), None);
     }
 
     #[test]

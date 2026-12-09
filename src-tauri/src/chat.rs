@@ -1,13 +1,16 @@
-//! Agent conversations: stored in SQLite, run in background tasks so several chats (and providers)
-//! can work at once, can be stopped, and accept queued messages while busy.
+//! Agent conversations: stored in SQLite, run in background tasks so several chats — and
+//! multiple turns within the same chat — can work in parallel, can be stopped individually or
+//! together, run without a hard wall-clock timeout, and support slash commands & skills.
 use crate::ai::{self, parse::Event, Provider};
 use crate::db::Db;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,9 +24,12 @@ pub struct Step {
     pub state: String,
 }
 
-/// A turn in progress: the AI message being written and its task.
+/// A turn in progress: one AI message being written and its background task.
 struct Live {
+    chat_id: i64,
     ai_id: i64,
+    user_text: String,
+    owns_session: bool,
     text: String,
     thinking: String,
     status: String,
@@ -34,7 +40,24 @@ struct Live {
     task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
+/// Snapshot of a sibling turn currently running in the same chat, injected into parallel turns
+/// so the user can ask what a long-running task is currently doing.
+#[derive(Clone, Debug)]
+struct ActiveSibling {
+    user_text: String,
+    status: String,
+    started_at: i64,
+    last_activity_at: i64,
+    last_log: Option<String>,
+    steps: Vec<Step>,
+    text_tail: String,
+}
+
+/// Keyed by `ai_id` so multiple turns can run concurrently even inside the same chat.
 static LIVE: LazyLock<Mutex<HashMap<i64, Live>>> = LazyLock::new(Default::default);
+/// Parallel `(user_msg_id, ai_id)` exchanges completed while a primary session turn was running,
+/// merged into the next session-resuming turn so the session stays aware of what was discussed.
+static PARALLEL_NOTES: LazyLock<Mutex<HashMap<i64, Vec<(i64, i64)>>>> = LazyLock::new(Default::default);
 const HISTORY_CHARS: usize = 12_000;
 
 #[derive(Serialize)]
@@ -45,6 +68,7 @@ pub struct ChatRow {
     model: Option<String>,
     updated_at: String,
     running: bool,
+    running_count: usize,
     context_tokens: i64,
     has_session: bool,
 }
@@ -63,6 +87,17 @@ pub struct MsgRow {
     files: Vec<String>,
     error: Option<String>,
     queued: bool,
+    running: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub category: String,
+    pub immediate: bool,
 }
 
 /// Marks empty AI messages left behind if the app crashed or closed mid-turn.
@@ -74,6 +109,7 @@ pub fn cleanup_orphaned(app: &AppHandle) {
          WHERE role = 'ai' AND text = '' AND error IS NULL",
         [],
     );
+    let _ = c.execute("UPDATE chat_messages SET queued = 0 WHERE queued = 1", []);
 }
 
 fn now_ms() -> i64 {
@@ -88,8 +124,12 @@ fn changed(app: &AppHandle, chat_id: i64) {
     let _ = app.emit("chats", chat_id);
 }
 
+fn running_count(chat_id: i64) -> usize {
+    LIVE.lock().unwrap().values().filter(|l| l.chat_id == chat_id).count()
+}
+
 fn is_running(chat_id: i64) -> bool {
-    LIVE.lock().unwrap().contains_key(&chat_id)
+    running_count(chat_id) > 0
 }
 
 fn normalize_tool_key(raw: &str) -> (&str, Option<&str>) {
@@ -241,6 +281,8 @@ fn emit_activity(app: &AppHandle, chat_id: i64, ai_id: i64, steps: &[Step], stat
 }
 
 /// Called directly by `mcp.rs` the instant the AI invokes a Dark Hub tool (before CLI stream may flush).
+/// When multiple turns are running simultaneously we avoid guessing which turn made the HTTP call
+/// and let each CLI's own JSON stream report its tool steps accurately.
 pub fn mcp_tool_start(app: &AppHandle, name: &str, args: &Value) {
     let detail = summarize_mcp_args(name, args);
     let label = humanize_tool_label(name);
@@ -248,13 +290,16 @@ pub fn mcp_tool_start(app: &AppHandle, name: &str, args: &Value) {
     let ts = now_ms();
     let updates: Vec<(i64, i64, Vec<Step>, String, Option<String>)> = {
         let mut live = LIVE.lock().unwrap();
-        live.iter_mut()
-            .filter(|(_, l)| l.ai_id > 0)
-            .map(|(&chat_id, l)| {
+        if live.len() != 1 {
+            return;
+        }
+        live.values_mut()
+            .filter(|l| l.ai_id > 0)
+            .map(|l| {
                 upsert_step(&mut l.steps, name, detail.clone(), "running");
                 l.status = status.clone();
                 l.last_activity_at = ts;
-                (chat_id, l.ai_id, l.steps.clone(), l.status.clone(), l.last_log.clone())
+                (l.chat_id, l.ai_id, l.steps.clone(), l.status.clone(), l.last_log.clone())
             })
             .collect()
     };
@@ -269,13 +314,14 @@ pub fn mcp_tool_finish(app: &AppHandle, name: &str, ok: bool) {
     let ts = now_ms();
     let updates: Vec<(i64, i64, Vec<Step>, String, Option<String>)> = {
         let mut live = LIVE.lock().unwrap();
-        live.iter_mut()
-            .filter(|(_, l)| l.ai_id > 0)
-            .map(|(&chat_id, l)| {
+        let single = live.len() == 1;
+        live.values_mut()
+            .filter(|l| l.ai_id > 0 && (single || l.steps.iter().any(|s| s.key == name && s.state == "running")))
+            .map(|l| {
                 upsert_step(&mut l.steps, name, None, state);
                 l.status = "Analisando resultado…".into();
                 l.last_activity_at = ts;
-                (chat_id, l.ai_id, l.steps.clone(), l.status.clone(), l.last_log.clone())
+                (l.chat_id, l.ai_id, l.steps.clone(), l.status.clone(), l.last_log.clone())
             })
             .collect()
     };
@@ -286,6 +332,14 @@ pub fn mcp_tool_finish(app: &AppHandle, name: &str, ok: bool) {
 
 #[tauri::command]
 pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
+    let counts: HashMap<i64, usize> = {
+        let live = LIVE.lock().unwrap();
+        let mut map = HashMap::new();
+        for l in live.values() {
+            *map.entry(l.chat_id).or_insert(0) += 1;
+        }
+        map
+    };
     let c = db.0.lock().unwrap();
     let mut st = c
         .prepare("SELECT id, title, provider, model, updated_at, context_tokens, session IS NOT NULL FROM chats ORDER BY updated_at DESC, id DESC")
@@ -293,13 +347,15 @@ pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
     let rows = st
         .query_map([], |r| {
             let id: i64 = r.get(0)?;
+            let count = counts.get(&id).copied().unwrap_or(0);
             Ok(ChatRow {
                 id,
                 title: r.get(1)?,
                 provider: r.get(2)?,
                 model: r.get(3)?,
                 updated_at: r.get(4)?,
-                running: is_running(id),
+                running: count > 0,
+                running_count: count,
                 context_tokens: r.get(5)?,
                 has_session: r.get(6)?,
             })
@@ -313,8 +369,9 @@ pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
 #[tauri::command]
 pub fn chat_compact(app: AppHandle, id: i64) -> Result<(), String> {
     if is_running(id) {
-        return Err("Pare a resposta atual antes de compactar a conversa".into());
+        return Err("Pare as respostas em andamento antes de compactar a conversa".into());
     }
+    PARALLEL_NOTES.lock().unwrap().remove(&id);
     let (provider, session): (String, Option<String>) = {
         let db = app.state::<Db>();
         let c = db.0.lock().unwrap();
@@ -352,7 +409,7 @@ pub fn chat_create(db: State<Db>, provider: Provider, model: Option<String>) -> 
 #[tauri::command]
 pub fn chat_set_model(db: State<Db>, id: i64, provider: Provider, model: Option<String>) -> Result<(), String> {
     if is_running(id) {
-        return Err("Pare a resposta atual antes de trocar o modelo".into());
+        return Err("Pare as respostas em andamento antes de trocar o modelo".into());
     }
     let c = db.0.lock().unwrap();
     c.execute(
@@ -365,11 +422,17 @@ pub fn chat_set_model(db: State<Db>, id: i64, provider: Provider, model: Option<
 
 #[tauri::command]
 pub fn chat_delete(app: AppHandle, id: i64) -> Result<(), String> {
-    if let Some(live) = LIVE.lock().unwrap().remove(&id) {
-        if let Some(task) = live.task {
+    let stopped: Vec<Live> = {
+        let mut live = LIVE.lock().unwrap();
+        let keys: Vec<i64> = live.iter().filter(|(_, l)| l.chat_id == id).map(|(&k, _)| k).collect();
+        keys.into_iter().filter_map(|k| live.remove(&k)).collect()
+    };
+    for l in stopped {
+        if let Some(task) = l.task {
             task.abort();
         }
     }
+    PARALLEL_NOTES.lock().unwrap().remove(&id);
     let db = app.state::<Db>();
     db.0.lock().unwrap().execute("DELETE FROM chats WHERE id = ?1", [id]).map_err(err)?;
     changed(&app, id);
@@ -397,47 +460,147 @@ pub fn chat_messages(db: State<Db>, id: i64) -> Result<Vec<MsgRow>, String> {
                     files: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
                     error: r.get(5)?,
                     queued: r.get(6)?,
+                    running: false,
                 })
             })
             .map_err(err)?;
         mapped.collect::<Result<_, _>>().map_err(err)?
     };
-    // The turn in progress lives in memory until it ends.
-    if let Some(live) = LIVE.lock().unwrap().get(&id) {
-        if let Some(m) = rows.iter_mut().find(|m| m.id == live.ai_id) {
-            m.text = live.text.clone();
-            m.thinking = live.thinking.clone();
-            m.status = live.status.clone();
-            m.started_at = Some(live.started_at);
-            m.last_activity_at = Some(live.last_activity_at);
-            m.last_log = live.last_log.clone();
-            m.steps = live.steps.clone();
+    // Overlay every turn currently in progress for this chat.
+    let live = LIVE.lock().unwrap();
+    for l in live.values().filter(|l| l.chat_id == id) {
+        if let Some(m) = rows.iter_mut().find(|m| m.id == l.ai_id) {
+            m.text = l.text.clone();
+            m.thinking = l.thinking.clone();
+            m.status = l.status.clone();
+            m.started_at = Some(l.started_at);
+            m.last_activity_at = Some(l.last_activity_at);
+            m.last_log = l.last_log.clone();
+            m.steps = l.steps.clone();
+            m.running = true;
         }
     }
     Ok(rows)
 }
 
-/// Stores the message; starts a turn when the agent is idle, else it waits in the queue.
+/// Stores the message and starts a turn immediately — even if another turn is already running
+/// in this chat (parallel execution with live context of what the other turn is doing).
 #[tauri::command]
 pub fn chat_send(app: AppHandle, id: i64, message: String, files: Vec<String>) -> Result<(), String> {
-    {
+    let ts = now_ms();
+    let (user_msg_id, ai_id, provider, model, db_session): (i64, i64, Provider, Option<String>, Option<String>) = {
         let db = app.state::<Db>();
         let c = db.0.lock().unwrap();
         c.execute(
-            "INSERT INTO chat_messages (chat_id, role, text, files, queued) VALUES (?1, 'user', ?2, ?3, 1)",
+            "INSERT INTO chat_messages (chat_id, role, text, files, queued) VALUES (?1, 'user', ?2, ?3, 0)",
             params![id, message, serde_json::to_string(&files).unwrap()],
         )
         .map_err(err)?;
+        let user_msg_id = c.last_insert_rowid();
         let title: String = message.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
         c.execute(
             "UPDATE chats SET updated_at = datetime('now'), title = CASE WHEN title = 'Nova conversa' THEN ?2 ELSE title END WHERE id = ?1",
             params![id, title],
         )
         .map_err(err)?;
-    }
-    if !start(&app, id) {
-        // Worker was already running; notify UI so the newly queued message appears immediately.
-        changed(&app, id);
+        let (provider_s, model, session): (String, Option<String>, Option<String>) =
+            c.query_row("SELECT provider, model, session FROM chats WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(err)?;
+        let provider: Provider = serde_json::from_value(json!(provider_s)).map_err(err)?;
+        c.execute("INSERT INTO chat_messages (chat_id, role) VALUES (?1, 'ai')", [id]).map_err(err)?;
+        let ai_id = c.last_insert_rowid();
+        (user_msg_id, ai_id, provider, model, session)
+    };
+
+    // Atomically claim session ownership (if idle) and capture live snapshots of any sibling runs.
+    let (owns_session, active_siblings): (bool, Vec<ActiveSibling>) = {
+        let mut live = LIVE.lock().unwrap();
+        let owns_session = !live.values().any(|l| l.chat_id == id && l.owns_session);
+        let siblings = live
+            .values()
+            .filter(|l| l.chat_id == id)
+            .map(|l| ActiveSibling {
+                user_text: l.user_text.clone(),
+                status: l.status.clone(),
+                started_at: l.started_at,
+                last_activity_at: l.last_activity_at,
+                last_log: l.last_log.clone(),
+                steps: l.steps.clone(),
+                text_tail: l.text.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect(),
+            })
+            .collect();
+        live.insert(
+            ai_id,
+            Live {
+                chat_id: id,
+                ai_id,
+                user_text: message.clone(),
+                owns_session,
+                text: String::new(),
+                thinking: String::new(),
+                status: "Iniciando agente…".into(),
+                started_at: ts,
+                last_activity_at: ts,
+                last_log: None,
+                steps: vec![],
+                task: None,
+            },
+        );
+        (owns_session, siblings)
+    };
+
+    let turn_session = if owns_session { db_session } else { None };
+    let pending_notes: Vec<(i64, i64)> = if owns_session {
+        PARALLEL_NOTES.lock().unwrap().remove(&id).unwrap_or_default()
+    } else {
+        vec![]
+    };
+
+    let (history_block, parallel_notes_block) = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        let h = if turn_session.is_none() {
+            history(&c, id, user_msg_id)?
+        } else {
+            String::new()
+        };
+        let notes = if turn_session.is_some() && !pending_notes.is_empty() {
+            format_parallel_notes(&c, &pending_notes)?
+        } else {
+            String::new()
+        };
+        (h, notes)
+    };
+
+    let siblings_block = format_active_siblings(&active_siblings, ts);
+    let expanded_msg = expand_hub_shortcut(&message);
+    let prompt = assemble_prompt(&expanded_msg, &history_block, &parallel_notes_block, &siblings_block, &files);
+
+    let mut dirs: Vec<String> = files
+        .iter()
+        .filter_map(|f| Path::new(f).parent().map(|d| d.display().to_string()))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+
+    let turn = Turn {
+        ai_id,
+        user_msg_id,
+        owns_session,
+        provider,
+        model,
+        session: turn_session,
+        prompt,
+        dirs,
+    };
+
+    changed(&app, id);
+
+    let app2 = app.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        run_turn(&app2, id, turn).await;
+    });
+    if let Some(l) = LIVE.lock().unwrap().get_mut(&ai_id) {
+        l.task = Some(task);
     }
     Ok(())
 }
@@ -458,7 +621,7 @@ fn extension_for_mime(mime: Option<&str>) -> &'static str {
     }
 }
 
-fn save_attachment_bytes(dir: &std::path::Path, data_base64: &str, mime: Option<&str>) -> Result<String, String> {
+fn save_attachment_bytes(dir: &Path, data_base64: &str, mime: Option<&str>) -> Result<String, String> {
     use base64::Engine;
     const MAX_BYTES: usize = 25 * 1024 * 1024;
     let payload = data_base64
@@ -486,12 +649,15 @@ fn save_attachment_bytes(dir: &std::path::Path, data_base64: &str, mime: Option<
     Ok(path.display().to_string())
 }
 
-/// Removes a message that is still waiting in the queue.
+/// Removes a legacy queued message if any exists.
 #[tauri::command]
 pub fn chat_unqueue(app: AppHandle, message_id: i64) -> Result<(), String> {
     let db = app.state::<Db>();
     let c = db.0.lock().unwrap();
-    let chat: Option<i64> = c.query_row("SELECT chat_id FROM chat_messages WHERE id = ?1 AND queued = 1", [message_id], |r| r.get(0)).optional().map_err(err)?;
+    let chat: Option<i64> = c
+        .query_row("SELECT chat_id FROM chat_messages WHERE id = ?1 AND queued = 1", [message_id], |r| r.get(0))
+        .optional()
+        .map_err(err)?;
     c.execute("DELETE FROM chat_messages WHERE id = ?1 AND queued = 1", [message_id]).map_err(err)?;
     drop(c);
     if let Some(chat) = chat {
@@ -500,95 +666,53 @@ pub fn chat_unqueue(app: AppHandle, message_id: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Stops the current answer (the CLI process is killed). Queued messages are sent next.
+/// Stops one running answer (`ai_id: Some(...)`) or every running answer in the chat (`ai_id: None`).
 #[tauri::command]
-pub fn chat_stop(app: AppHandle, id: i64) -> Result<(), String> {
-    let Some(mut live) = LIVE.lock().unwrap().remove(&id) else { return Ok(()) };
-    if let Some(task) = live.task {
-        task.abort();
-    }
-    for s in &mut live.steps {
-        if s.state == "running" {
-            s.state = "error".into();
+pub fn chat_stop(app: AppHandle, id: i64, ai_id: Option<i64>) -> Result<(), String> {
+    let stopped: Vec<Live> = {
+        let mut live = LIVE.lock().unwrap();
+        match ai_id {
+            Some(target) => {
+                if live.get(&target).is_some_and(|l| l.chat_id == id) {
+                    live.remove(&target).into_iter().collect()
+                } else {
+                    vec![]
+                }
+            }
+            None => {
+                let keys: Vec<i64> = live.iter().filter(|(_, l)| l.chat_id == id).map(|(&k, _)| k).collect();
+                keys.into_iter().filter_map(|k| live.remove(&k)).collect()
+            }
         }
+    };
+    if stopped.is_empty() {
+        return Ok(());
     }
-    {
+    for mut item in stopped {
+        if let Some(task) = item.task.take() {
+            task.abort();
+        }
+        for s in &mut item.steps {
+            if s.state == "running" {
+                s.state = "error".into();
+            }
+        }
         let db = app.state::<Db>();
         let c = db.0.lock().unwrap();
         c.execute(
             "UPDATE chat_messages SET text = ?2, tools = ?3, error = 'Interrompido' WHERE id = ?1",
-            params![live.ai_id, live.text, serde_json::to_string(&live.steps).unwrap()],
+            params![item.ai_id, item.text, serde_json::to_string(&item.steps).unwrap()],
         )
         .map_err(err)?;
     }
-    if !start(&app, id) {
-        changed(&app, id);
-    }
+    changed(&app, id);
     Ok(())
-}
-
-/// Spawns the worker for a chat unless one is running. Prepares the first turn synchronously so the
-/// AI message row already exists in SQLite before `chat_send` returns and emits `"chats"`.
-/// Returns true if a new worker was started (and already emitted `changed`).
-fn start(app: &AppHandle, id: i64) -> bool {
-    {
-        let mut live = LIVE.lock().unwrap();
-        if live.contains_key(&id) {
-            return false;
-        }
-        let ts = now_ms();
-        live.insert(
-            id,
-            Live {
-                ai_id: 0,
-                text: String::new(),
-                thinking: String::new(),
-                status: "Iniciando agente…".into(),
-                started_at: ts,
-                last_activity_at: ts,
-                last_log: None,
-                steps: vec![],
-                task: None,
-            },
-        );
-    }
-    let first = match next_turn(app, id) {
-        Ok(Some(turn)) => turn,
-        Ok(None) => {
-            LIVE.lock().unwrap().remove(&id);
-            return false;
-        }
-        Err(e) => {
-            eprintln!("chat {id}: {e}");
-            LIVE.lock().unwrap().remove(&id);
-            return false;
-        }
-    };
-    let app2 = app.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        let mut current = Some(first);
-        while let Some(turn) = current {
-            run_turn(&app2, id, turn).await;
-            changed(&app2, id);
-            current = match next_turn(&app2, id) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("chat {id}: {e}");
-                    None
-                }
-            };
-        }
-        LIVE.lock().unwrap().remove(&id);
-        changed(&app2, id);
-    });
-    if let Some(l) = LIVE.lock().unwrap().get_mut(&id) {
-        l.task = Some(task);
-    }
-    true
 }
 
 struct Turn {
     ai_id: i64,
+    user_msg_id: i64,
+    owns_session: bool,
     provider: Provider,
     model: Option<String>,
     session: Option<String>,
@@ -596,66 +720,200 @@ struct Turn {
     dirs: Vec<String>,
 }
 
-/// Takes the queued messages and creates the empty AI message they will be answered in.
-fn next_turn(app: &AppHandle, id: i64) -> Result<Option<Turn>, String> {
-    let db = app.state::<Db>();
-    let c = db.0.lock().unwrap();
-    let mut st = c.prepare("SELECT id, text, files FROM chat_messages WHERE chat_id = ?1 AND queued = 1 ORDER BY id").map_err(err)?;
-    let pending: Vec<(i64, String, String)> = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
-    drop(st);
-    if pending.is_empty() {
-        return Ok(None);
+/// Expands Dark Hub shortcut slash commands into clear prompts for any provider while leaving
+/// CLI-native slash commands (`/plan`, `/goal`, `/boost`, skills, etc.) untouched.
+fn expand_hub_shortcut(message: &str) -> String {
+    let trimmed = message.trim();
+    if !trimmed.starts_with('/') {
+        return message.to_owned();
     }
-    let (provider, model, session): (String, Option<String>, Option<String>) =
-        c.query_row("SELECT provider, model, session FROM chats WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(err)?;
-    let provider: Provider = serde_json::from_value(json!(provider)).map_err(err)?;
-
-    let first = pending[0].0;
-    let mut prompt = String::new();
-    if session.is_none() {
-        prompt = history(&c, id, first)?;
-    }
-    let mut files: Vec<String> = vec![];
-    for (_, text, f) in &pending {
-        if !prompt.is_empty() {
-            prompt.push_str("\n\n");
+    let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((c, r)) => (c, r.trim()),
+        None => (trimmed, ""),
+    };
+    match cmd.to_ascii_lowercase().as_str() {
+        "/status" => {
+            if rest.is_empty() {
+                "Verifique o status atual do Dark Hub (use hub_status) e resuma o que já está configurado e o que falta.".into()
+            } else {
+                format!("Verifique o status atual do Dark Hub (use hub_status) considerando: {rest}")
+            }
         }
-        prompt.push_str(text);
-        files.extend(serde_json::from_str::<Vec<String>>(f).unwrap_or_default());
+        "/ideias" => {
+            if rest.is_empty() {
+                "Liste as ideias virais recentes já salvas no Dark Hub (use list_ideas) e destaque as mais promissoras.".into()
+            } else {
+                format!("Cace ideias virais recentes (últimos 2 meses, ≥ 10k views) no nicho: {rest}. Use hunt_ideas e destaque as 3 melhores oportunidades.")
+            }
+        }
+        "/moldes" => {
+            if rest.is_empty() {
+                "Liste todos os moldes de produção cadastrados no Dark Hub (use list_molds) e faça um resumo prático.".into()
+            } else {
+                format!("Trabalhe nos moldes de produção do Dark Hub (list_molds / save_mold): {rest}")
+            }
+        }
+        "/videos" => {
+            if rest.is_empty() {
+                "Liste os vídeos atuais do Dark Hub (use list_videos) agrupados por status.".into()
+            } else {
+                format!("Consulte os vídeos do Dark Hub (use list_videos) com foco em: {rest}")
+            }
+        }
+        "/playlists" => {
+            if rest.is_empty() {
+                "Liste as playlists dos canais conectados no Dark Hub (use list_playlists).".into()
+            } else {
+                format!("Gerencie playlists no YouTube (use list_playlists / create_playlist / add_to_playlist): {rest}")
+            }
+        }
+        "/analytics" => {
+            if rest.is_empty() {
+                "Consulte o analytics dos canais conectados no Dark Hub (use analytics) e apresente um resumo de desempenho.".into()
+            } else {
+                format!("Consulte o analytics dos canais do Dark Hub (use analytics) considerando: {rest}")
+            }
+        }
+        _ => message.to_owned(),
     }
-    if !files.is_empty() {
-        let list: Vec<String> = files.iter().map(|f| format!("- {f}")).collect();
-        prompt.push_str(&format!("\n\nArquivos anexados (leia-os com sua ferramenta de leitura de arquivos):\n{}", list.join("\n")));
-    }
-    let mut dirs: Vec<String> = files.iter().filter_map(|f| std::path::Path::new(f).parent().map(|d| d.display().to_string())).collect();
-    dirs.sort();
-    dirs.dedup();
+}
 
-    c.execute("UPDATE chat_messages SET queued = 0 WHERE chat_id = ?1 AND queued = 1 AND id <= ?2", params![id, pending.last().unwrap().0]).map_err(err)?;
-    c.execute("INSERT INTO chat_messages (chat_id, role) VALUES (?1, 'ai')", [id]).map_err(err)?;
-    let ai_id = c.last_insert_rowid();
-    drop(c);
-    if let Some(l) = LIVE.lock().unwrap().get_mut(&id) {
-        let ts = now_ms();
-        l.ai_id = ai_id;
-        l.text.clear();
-        l.thinking.clear();
-        l.status = "Iniciando agente…".into();
-        l.started_at = ts;
-        l.last_activity_at = ts;
-        l.last_log = None;
-        l.steps.clear();
+/// Assembles the final prompt sent to the CLI.
+/// When the user invokes a CLI slash command (`/plan`, `/goal`, `/skill`, etc.), keeps the slash
+/// command at byte 0 so the CLI recognizes and expands it, placing context blocks right after.
+fn assemble_prompt(message: &str, history_block: &str, parallel_notes_block: &str, siblings_block: &str, files: &[String]) -> String {
+    let mut context_parts: Vec<&str> = vec![];
+    if !history_block.is_empty() {
+        context_parts.push(history_block);
     }
-    changed(app, id);
-    Ok(Some(Turn { ai_id, provider, model, session, prompt, dirs }))
+    if !parallel_notes_block.is_empty() {
+        context_parts.push(parallel_notes_block);
+    }
+    if !siblings_block.is_empty() {
+        context_parts.push(siblings_block);
+    }
+
+    let files_block = if files.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = files.iter().map(|f| format!("- {f}")).collect();
+        format!("Arquivos anexados (leia-os com sua ferramenta de leitura de arquivos):\n{}", list.join("\n"))
+    };
+
+    let mut prompt = String::new();
+    let is_slash = message.trim_start().starts_with('/');
+    if is_slash {
+        prompt.push_str(message.trim_start());
+        for part in context_parts {
+            prompt.push_str("\n\n");
+            prompt.push_str(part);
+        }
+    } else {
+        for part in context_parts {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(part);
+        }
+        if !prompt.is_empty() {
+            prompt.push_str("\n\nNova mensagem do usuário:\n");
+        }
+        prompt.push_str(message);
+    }
+    if !files_block.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&files_block);
+    }
+    prompt
+}
+
+fn format_duration_pt(sec: i64) -> String {
+    let s = sec.max(0);
+    let m = s / 60;
+    let r = s % 60;
+    if m > 0 {
+        format!("{m}m{r:02}s")
+    } else {
+        format!("{r}s")
+    }
+}
+
+fn format_active_siblings(siblings: &[ActiveSibling], now: i64) -> String {
+    if siblings.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[Tarefa(s) em execução em paralelo nesta conversa agora]\n");
+    for s in siblings {
+        let elapsed = format_duration_pt((now - s.started_at) / 1000);
+        let idle = format_duration_pt((now - s.last_activity_at) / 1000);
+        let req_preview: String = s.user_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+        out.push_str(&format!("- Pedido em andamento (há {elapsed}, último sinal há {idle}): \"{req_preview}\"\n"));
+        out.push_str(&format!("  Status atual: {}\n", s.status));
+        if !s.steps.is_empty() {
+            let summary: Vec<String> = s
+                .steps
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|st| match &st.detail {
+                    Some(d) => format!("[{}] {} ({d})", st.state, st.label),
+                    None => format!("[{}] {}", st.state, st.label),
+                })
+                .collect();
+            out.push_str(&format!("  Etapas: {}\n", summary.join("; ")));
+        }
+        if let Some(log) = &s.last_log {
+            out.push_str(&format!("  Último log do CLI: {log}\n"));
+        }
+        if !s.text_tail.trim().is_empty() {
+            out.push_str(&format!("  Trecho já gerado: {}\n", s.text_tail.trim()));
+        }
+    }
+    out.push_str(
+        "[Fim do status ao vivo — a tarefa acima continua rodando em paralelo. Responda à nova mensagem do usuário agora com base no histórico e no status ao vivo acima, sem refazer o trabalho que já está em andamento a menos que o usuário peça.]",
+    );
+    out
+}
+
+fn format_parallel_notes(c: &Connection, pairs: &[(i64, i64)]) -> Result<String, String> {
+    let mut lines = vec![];
+    for &(u_id, a_id) in pairs {
+        let u: Option<String> = c
+            .query_row("SELECT text FROM chat_messages WHERE id = ?1", [u_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let a: Option<String> = c
+            .query_row("SELECT text FROM chat_messages WHERE id = ?1", [a_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        if let Some(ut) = u.filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("Usuário: {ut}"));
+        }
+        if let Some(at) = a.filter(|s| !s.trim().is_empty()) {
+            let clipped: String = at.chars().take(1200).collect();
+            lines.push(format!("Você (em paralelo): {clipped}"));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "[Conversa paralela ocorrida enquanto o turno anterior rodava]\n{}\n[Fim da conversa paralela]",
+        lines.join("\n\n")
+    ))
 }
 
 /// Earlier messages as plain text, for a turn that cannot resume a CLI session
-/// (first turn after switching provider). Keeps the most recent part.
+/// (first turn after switching provider, compaction, or parallel turn). Keeps the most recent part.
 fn history(c: &Connection, id: i64, before: i64) -> Result<String, String> {
     let mut st = c.prepare("SELECT role, text FROM chat_messages WHERE chat_id = ?1 AND id < ?2 AND text != '' ORDER BY id").map_err(err)?;
     let lines: Vec<String> = st
-        .query_map(params![id, before], |r| Ok(format!("{}: {}", if r.get::<_, String>(0)? == "user" { "Usuário" } else { "Você" }, r.get::<_, String>(1)?)))
+        .query_map(params![id, before], |r| {
+            Ok(format!("{}: {}", if r.get::<_, String>(0)? == "user" { "Usuário" } else { "Você" }, r.get::<_, String>(1)?))
+        })
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
@@ -664,15 +922,17 @@ fn history(c: &Connection, id: i64, before: i64) -> Result<String, String> {
     }
     let all = lines.join("\n\n");
     let tail: String = all.chars().rev().take(HISTORY_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
-    Ok(format!("[Histórico desta conversa, para contexto]\n{tail}\n[Fim do histórico]\n\nNova mensagem do usuário:"))
+    Ok(format!("[Histórico desta conversa, para contexto]\n{tail}\n[Fim do histórico]"))
 }
 
 async fn run_turn(app: &AppHandle, id: i64, t: Turn) {
+    let ai_id = t.ai_id;
+    let owns_session = t.owns_session;
     let push = |ev: &Event| {
         let ts = now_ms();
         let mut activity_snapshot: Option<(Vec<Step>, String, Option<String>)> = None;
         let mut forward = true;
-        if let Some(l) = LIVE.lock().unwrap().get_mut(&id) {
+        if let Some(l) = LIVE.lock().unwrap().get_mut(&ai_id) {
             l.last_activity_at = ts;
             match ev {
                 Event::Delta(s) => {
@@ -745,46 +1005,301 @@ async fn run_turn(app: &AppHandle, id: i64, t: Turn) {
                 _ => {}
             }
         }
-        if let Event::Session(sid) = ev {
-            let db = app.state::<Db>();
-            let _ = db.0.lock().unwrap().execute("UPDATE chats SET session = ?2 WHERE id = ?1", params![id, sid]);
-        }
-        if let Event::Usage(tokens) = ev {
-            let db = app.state::<Db>();
-            let _ = db.0.lock().unwrap().execute("UPDATE chats SET context_tokens = ?2 WHERE id = ?1", params![id, *tokens as i64]);
-            changed(app, id);
+        if owns_session {
+            if let Event::Session(sid) = ev {
+                let db = app.state::<Db>();
+                let _ = db.0.lock().unwrap().execute("UPDATE chats SET session = ?2 WHERE id = ?1", params![id, sid]);
+            }
+            if let Event::Usage(tokens) = ev {
+                let db = app.state::<Db>();
+                let _ = db.0.lock().unwrap().execute("UPDATE chats SET context_tokens = ?2 WHERE id = ?1", params![id, *tokens as i64]);
+                changed(app, id);
+            }
         }
         if let Some((steps, status, last_log)) = activity_snapshot {
-            emit_activity(app, id, t.ai_id, &steps, &status, ts, last_log.as_deref());
+            emit_activity(app, id, ai_id, &steps, &status, ts, last_log.as_deref());
         }
         if forward {
-            let _ = app.emit("chat", json!({ "chat_id": id, "ai_id": t.ai_id, "event": ev }));
+            let _ = app.emit("chat", json!({ "chat_id": id, "ai_id": ai_id, "event": ev }));
         }
     };
+
     let auto_approve = {
         let db = app.state::<Db>();
         let c = db.0.lock().unwrap();
         crate::secrets::setting(&c, "chat_auto_approve").map(|v| v != "false").unwrap_or(true)
     };
-    let res = ai::run(t.provider, t.model.as_deref(), &t.prompt, t.session.as_deref(), &t.dirs, true, auto_approve, Duration::from_secs(1800), push).await;
-    let (text, mut steps) = LIVE.lock().unwrap().get(&id).map(|l| (l.text.clone(), l.steps.clone())).unwrap_or_default();
+
+    // No wall-clock timeout: the user decides when to stop via the Stop button.
+    let res = ai::run(t.provider, t.model.as_deref(), &t.prompt, t.session.as_deref(), &t.dirs, true, auto_approve, None, push).await;
+
+    // Atomically remove from LIVE; if `chat_stop` already removed it, do not overwrite 'Interrompido'.
+    let Some(live_entry) = LIVE.lock().unwrap().remove(&ai_id) else {
+        return;
+    };
+    let mut steps = live_entry.steps;
     let final_step_state = if res.is_ok() { "done" } else { "error" };
     for st in &mut steps {
         if st.state == "running" {
             st.state = final_step_state.into();
         }
     }
-    let db = app.state::<Db>();
-    let c = db.0.lock().unwrap();
     let (text, error) = match res {
         Ok((full, _)) => (full, None),
-        Err(e) => (text, Some(e)),
+        Err(e) => (live_entry.text, Some(e)),
     };
-    let _ = c.execute(
-        "UPDATE chat_messages SET text = ?2, tools = ?3, error = ?4 WHERE id = ?1",
-        params![t.ai_id, text, serde_json::to_string(&steps).unwrap(), error],
-    );
-    let _ = c.execute("UPDATE chats SET updated_at = datetime('now') WHERE id = ?1", [id]);
+    {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        let _ = c.execute(
+            "UPDATE chat_messages SET text = ?2, tools = ?3, error = ?4 WHERE id = ?1",
+            params![ai_id, text, serde_json::to_string(&steps).unwrap(), error],
+        );
+        let _ = c.execute("UPDATE chats SET updated_at = datetime('now') WHERE id = ?1", [id]);
+    }
+    if !owns_session {
+        PARALLEL_NOTES.lock().unwrap().entry(id).or_default().push((t.user_msg_id, ai_id));
+    }
+    changed(app, id);
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands discovery (Dark Hub built-ins + CLI commands + local skills)
+// ---------------------------------------------------------------------------
+
+static SLASH_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<SlashCommand>)>>> = LazyLock::new(Default::default);
+const SLASH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+const INTERNAL_SKILLS: &[&str] = &[
+    "swarm_monitor",
+    "swarm_pane",
+    "swarm_narrator",
+    "native_swarm",
+    "native_swarm_coordination",
+];
+
+fn user_home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn hub_builtin_commands() -> Vec<SlashCommand> {
+    let item = |name: &str, description: &str, hint: Option<&str>, immediate: bool| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        hint: hint.map(str::to_owned),
+        category: "Dark Hub".into(),
+        immediate,
+    };
+    vec![
+        item("status", "Verificar status do Hub (canais, ferramentas e fila)", None, true),
+        item("ideias", "Caçar ideias virais recentes (últimos 2 meses, ≥ 10k views)", Some("[nicho]"), false),
+        item("moldes", "Listar ou criar moldes de produção", Some("[descrição]"), false),
+        item("videos", "Listar vídeos em produção e fila de publicação", Some("[filtro]"), true),
+        item("playlists", "Listar ou criar playlists nos canais conectados", Some("[detalhes]"), false),
+        item("analytics", "Consultar métricas e analytics dos canais conectados", None, true),
+        item("compact", "Compactar o contexto da conversa atual", None, true),
+        item("nova", "Iniciar uma nova conversa limpa", None, true),
+        item("parar", "Parar resposta(s) em andamento nesta conversa", None, true),
+    ]
+}
+
+fn cli_builtin_commands(provider: Provider) -> Vec<SlashCommand> {
+    let item = |name: &str, description: &str, hint: Option<&str>, immediate: bool| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        hint: hint.map(str::to_owned),
+        category: "CLI".into(),
+        immediate,
+    };
+    match provider {
+        Provider::Antigravity => vec![
+            item("plan", "Planejar passo a passo antes de executar", Some("[tarefa]"), false),
+            item("goal", "Continuar trabalhando de forma autônoma até concluir o objetivo", Some("[objetivo]"), false),
+            item("boost", "Ativar raciocínio profundo multi-perspectiva", Some("[tarefa]"), false),
+            item("grill-me", "Entrevista rápida para alinhar decisões antes de agir", Some("[tema]"), false),
+            item("browser", "Delegar navegação e interação web ao subagente de navegador", Some("[tarefa]"), false),
+            item("teamwork", "Orquestrar múltiplos agentes em paralelo", Some("[projeto]"), false),
+            item("learn", "Transformar aprendizados da conversa em regras ou skills", Some("[lição]"), false),
+            item("schedule", "Agendar tarefa recorrente ou temporizador", Some("[instrução]"), false),
+            item("antigravity-guide", "Consultar documentação e recursos do Antigravity", Some("[pergunta]"), false),
+            item("agy-customizations", "Criar ou configurar skills, regras, plugins, hooks ou MCPs", Some("[pedido]"), false),
+        ],
+        Provider::Claude => vec![
+            item("review", "Revisar alterações, roteiro ou código em detalhe", Some("[alvo]"), false),
+            item("init", "Analisar contexto e instruções do workspace", None, true),
+        ],
+        Provider::Codex => vec![
+            item("review", "Revisar alterações ou conteúdo em detalhe", Some("[alvo]"), false),
+        ],
+    }
+}
+
+/// Reads the first 2 KB of a Markdown skill/workflow file and extracts `(name, description)` from
+/// YAML frontmatter or the first heading/body line.
+fn parse_markdown_command(path: &Path, fallback_name: &str) -> (String, String) {
+    let mut buf = [0u8; 2048];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+
+    let mut name: Option<String> = None;
+    let mut desc: Option<String> = None;
+
+    let mut lines = head.lines();
+    if lines.next().is_some_and(|l| l.trim() == "---") {
+        for line in lines.by_ref() {
+            let t = line.trim();
+            if t == "---" {
+                break;
+            }
+            if let Some(v) = t.strip_prefix("name:") {
+                let clean = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !clean.is_empty() && !clean.contains(char::is_whitespace) {
+                    name = Some(clean.to_owned());
+                }
+            } else if let Some(v) = t.strip_prefix("description:") {
+                let clean = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !clean.is_empty() {
+                    desc = Some(clean.chars().take(140).collect());
+                }
+            }
+        }
+    }
+    if desc.is_none() {
+        for line in head.lines() {
+            let t = line.trim();
+            if t.is_empty() || t == "---" || t.starts_with("name:") || t.starts_with("description:") {
+                continue;
+            }
+            let clean = t.trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                desc = Some(clean.chars().take(140).collect());
+                break;
+            }
+        }
+    }
+    (
+        name.unwrap_or_else(|| fallback_name.to_owned()),
+        desc.unwrap_or_else(|| "Comando / skill instalada".into()),
+    )
+}
+
+fn scan_markdown_files(dir: &Path, category: &str) -> Vec<SlashCommand> {
+    let mut out = vec![];
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if stem.starts_with('.') || stem.eq_ignore_ascii_case("readme") {
+            continue;
+        }
+        let (name, description) = parse_markdown_command(&path, stem);
+        if INTERNAL_SKILLS.contains(&name.as_str()) {
+            continue;
+        }
+        out.push(SlashCommand {
+            name,
+            description,
+            hint: None,
+            category: category.into(),
+            immediate: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn scan_skill_dirs(dir: &Path, category: &str) -> Vec<SlashCommand> {
+    let mut out = vec![];
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if folder.starts_with('.') {
+            continue;
+        }
+        let skill_md = path.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let (name, description) = parse_markdown_command(&skill_md, folder);
+        if INTERNAL_SKILLS.contains(&name.as_str()) || INTERNAL_SKILLS.contains(&folder) {
+            continue;
+        }
+        out.push(SlashCommand {
+            name,
+            description,
+            hint: None,
+            category: category.into(),
+            immediate: false,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn discover_slash_commands(provider: Provider) -> Vec<SlashCommand> {
+    let home = user_home();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result: Vec<SlashCommand> = vec![];
+    let mut push_unique = |list: Vec<SlashCommand>| {
+        for cmd in list {
+            let key = cmd.name.trim_start_matches('/').to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                result.push(cmd);
+            }
+        }
+    };
+
+    push_unique(hub_builtin_commands());
+    push_unique(cli_builtin_commands(provider));
+
+    match provider {
+        Provider::Antigravity => {
+            push_unique(scan_markdown_files(&home.join(".gemini").join("antigravity").join("global_workflows"), "Workflow"));
+            push_unique(scan_skill_dirs(&home.join(".gemini").join("antigravity").join("skills"), "Skill"));
+            push_unique(scan_skill_dirs(&home.join(".agents").join("skills"), "Skill"));
+            push_unique(scan_skill_dirs(&home.join(".gemini").join("antigravity").join("builtin").join("skills"), "Skill"));
+        }
+        Provider::Claude => {
+            push_unique(scan_markdown_files(&home.join(".claude").join("commands"), "Workflow"));
+            push_unique(scan_skill_dirs(&home.join(".claude").join("skills"), "Skill"));
+            push_unique(scan_skill_dirs(&home.join(".agents").join("skills"), "Skill"));
+        }
+        Provider::Codex => {
+            push_unique(scan_markdown_files(&home.join(".codex").join("prompts"), "Workflow"));
+            push_unique(scan_skill_dirs(&home.join(".codex").join("skills"), "Skill"));
+            push_unique(scan_skill_dirs(&home.join(".agents").join("skills"), "Skill"));
+        }
+    }
+
+    result
+}
+
+#[tauri::command]
+pub async fn chat_slash_commands(provider: Provider) -> Vec<SlashCommand> {
+    let key = provider.tool_id().to_owned();
+    {
+        let cache = SLASH_CACHE.lock().unwrap();
+        if let Some((at, list)) = cache.get(&key) {
+            if at.elapsed() < SLASH_CACHE_TTL {
+                return list.clone();
+            }
+        }
+    }
+    let list = tauri::async_runtime::spawn_blocking(move || discover_slash_commands(provider))
+        .await
+        .unwrap_or_default();
+    SLASH_CACHE.lock().unwrap().insert(key, (Instant::now(), list.clone()));
+    list
 }
 
 #[cfg(test)]
@@ -793,7 +1308,7 @@ mod tests {
 
     #[test]
     fn history_keeps_recent_messages_before_the_pending_ones() {
-        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        let c = crate::db::open(Path::new(":memory:")).unwrap();
         c.execute("INSERT INTO chats (id, provider) VALUES (1, 'claude')", []).unwrap();
         for (role, text) in [("user", "oi"), ("ai", "olá"), ("user", "nova")] {
             c.execute("INSERT INTO chat_messages (chat_id, role, text) VALUES (1, ?1, ?2)", [role, text]).unwrap();
@@ -828,5 +1343,50 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), b"hello");
         assert!(save_attachment_bytes(&dir, "", Some("image/png")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_command_stays_at_byte_zero_even_with_context() {
+        let prompt = assemble_prompt("/plan criar canal", "[Histórico]", "", "[Sibling]", &[]);
+        assert!(prompt.starts_with("/plan criar canal"));
+        assert!(prompt.contains("[Histórico]") && prompt.contains("[Sibling]"));
+
+        let normal = assemble_prompt("por que está demorando?", "[Histórico]", "", "[Sibling]", &[]);
+        assert!(normal.starts_with("[Histórico]"));
+        assert!(normal.ends_with("Nova mensagem do usuário:\npor que está demorando?"));
+    }
+
+    #[test]
+    fn hub_shortcuts_expand_and_cli_commands_pass_through() {
+        assert!(expand_hub_shortcut("/status").contains("hub_status"));
+        assert!(expand_hub_shortcut("/ideias mistérios").contains("mistérios"));
+        assert_eq!(expand_hub_shortcut("/plan fazer algo"), "/plan fazer algo");
+    }
+
+    #[test]
+    fn parses_skill_frontmatter_and_formats_siblings() {
+        let dir = std::env::temp_dir().join(format!("dark-hub-skill-test-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("SKILL.md");
+        std::fs::write(&md, "---\nname: meu-skill\ndescription: Faz algo incrível\n---\n# Corpo\n").unwrap();
+        let (name, desc) = parse_markdown_command(&md, "fallback");
+        assert_eq!(name, "meu-skill");
+        assert_eq!(desc, "Faz algo incrível");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let now = 1_000_000;
+        let block = format_active_siblings(
+            &[ActiveSibling {
+                user_text: "Crie um vídeo longo".into(),
+                status: "Caçando vídeos virais…".into(),
+                started_at: now - 125_000,
+                last_activity_at: now - 5_000,
+                last_log: Some("fetching".into()),
+                steps: vec![Step { key: "hunt_ideas".into(), label: "Caçando vídeos virais".into(), detail: Some("espaço".into()), state: "running".into() }],
+                text_tail: String::new(),
+            }],
+            now,
+        );
+        assert!(block.contains("2m05s") && block.contains("Caçando vídeos virais (espaço)") && block.contains("fetching"));
     }
 }
