@@ -201,7 +201,7 @@ mod tests {
     async fn renders_a_captioned_short_end_to_end() {
         let dir = std::env::temp_dir().join("dark-hub-render-test");
         std::fs::create_dir_all(&dir).unwrap();
-        crate::media::kit::banner("Teste", "render", "#101020", "#e8743b", &dir.join("img.png")).unwrap();
+        crate::media::kit::banner("Teste", "render", "#101020", "#e8743b", "grid", &dir.join("img.png")).unwrap();
         let words = crate::media::tts::synthesize("Este é um teste curto de renderização com legendas.", "pt-BR-AntonioNeural", &dir.join("s0.mp3")).unwrap();
         join_audio(&dir, &["s0.mp3".into()], "narration.m4a").await.unwrap();
         let d = duration(&dir.join("s0.mp3")).await.unwrap();

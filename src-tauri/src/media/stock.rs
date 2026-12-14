@@ -16,15 +16,18 @@ pub struct Keys {
 
 pub async fn search(keys: &Keys, query: &str, portrait: bool, n: usize) -> Result<Vec<Photo>, String> {
     if let Some(k) = &keys.pixabay {
-        let found = pixabay(k, query, portrait, n).await?;
-        if !found.is_empty() {
-            return Ok(found);
+        // A provider hiccup must not sink the video: fall through to the next source.
+        if let Ok(found) = pixabay(k, query, portrait, n).await {
+            if !found.is_empty() {
+                return Ok(found);
+            }
         }
     }
     if let Some(k) = &keys.pexels {
-        let found = pexels::search(k, query, portrait, n).await?;
-        if !found.is_empty() {
-            return Ok(found.into_iter().map(|url| Photo { url, credit: None }).collect());
+        if let Ok(found) = pexels::search(k, query, portrait, n).await {
+            if !found.is_empty() {
+                return Ok(found.into_iter().map(|url| Photo { url, credit: None }).collect());
+            }
         }
     }
     wikimedia(query, portrait, n).await

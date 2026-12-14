@@ -22,6 +22,7 @@ export type Channel = {
   has_previous_identity: boolean;
   banner: string | null;
   avatar: string | null;
+  watermark: string | null;
 };
 
 export type Video = {
