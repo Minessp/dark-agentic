@@ -295,7 +295,7 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
         )}
       </Step>
 
-      <Step n={2} title="Banner e avatar" done={!!ch.banner}>
+      <Step n={2} title="Banner, avatar e marca d'água" done={!!ch.banner}>
         <div>
           <Button onClick={() => kit.mutate()} busy={kit.isPending} disabled={!id.description}>
             {ch.banner ? "Gerar de novo" : "Gerar kit visual"}
@@ -306,6 +306,7 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
           <div className="flex flex-col items-start gap-4 sm:flex-row">
             <img src={fileUrl(ch.banner, stamp)} className="w-full min-w-0 flex-1 rounded-md border border-line" alt="Banner" />
             {ch.avatar && <img src={fileUrl(ch.avatar, stamp)} className="size-20 shrink-0 rounded-full border border-line sm:size-24" alt="Avatar" />}
+            {ch.watermark && <img src={fileUrl(ch.watermark, stamp)} className="size-12 shrink-0 rounded-md border border-line bg-raised" alt="Marca d'água" title="Marca d'água (150x150)" />}
           </div>
         )}
       </Step>
@@ -344,6 +345,11 @@ function Studio({ ch, onDeleted }: { ch: Channel; onDeleted: () => void }) {
           {ch.avatar && (
             <Button onClick={() => revealItemInDir(ch.avatar!)}>
               <FolderOpen size={13} /> Arquivo do avatar
+            </Button>
+          )}
+          {ch.watermark && (
+            <Button onClick={() => revealItemInDir(ch.watermark!)}>
+              <FolderOpen size={13} /> Marca d'água
             </Button>
           )}
           {ch.youtube_channel_id && (

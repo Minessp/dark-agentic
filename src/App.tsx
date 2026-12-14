@@ -56,6 +56,20 @@ export default function App() {
 
   useEffect(() => localStorage.setItem("nav.collapsed", collapsed ? "1" : "0"), [collapsed]);
 
+  // WebView2 can leave the surface blank after maximize/fullscreen; nudging a repaint on resize recovers it.
+  useEffect(() => {
+    let raf = 0;
+    const repaint = () => {
+      cancelAnimationFrame(raf);
+      document.body.style.transform = "translateZ(0)";
+      raf = requestAnimationFrame(() => {
+        document.body.style.transform = "";
+      });
+    };
+    window.addEventListener("resize", repaint);
+    return () => window.removeEventListener("resize", repaint);
+  }, []);
+
   // Ctrl+1..8 jumps between sections; Escape closes the mobile nav drawer.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

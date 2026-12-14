@@ -269,15 +269,24 @@ pub async fn run(
 }
 
 /// Asks for JSON matching `T`. One corrective retry when parsing fails.
-pub async fn run_json<T: DeserializeOwned>(p: Provider, model: Option<&str>, prompt: &str, timeout: Duration) -> Result<T, String> {
+pub async fn run_json<T: DeserializeOwned>(
+    p: Provider, model: Option<&str>, prompt: &str, timeout: Duration,
+    validate: impl Fn(&mut T) -> Result<(), String>,
+) -> Result<T, String> {
+    let decode = |text: &str| {
+        let mut value = parse::extract_json(text)?;
+        validate(&mut value)?;
+        Ok::<T, String>(value)
+    };
     let ask = format!("{prompt}\n\nResponda APENAS com JSON válido, sem texto antes ou depois, sem cercas de código.");
     let (text, session) = run(p, model, &ask, None, &[], false, false, Some(timeout), |_| {}).await?;
-    match parse::extract_json(&text) {
+    match decode(&text) {
         Ok(v) => Ok(v),
         Err(e) => {
-            let fix = format!("Seu JSON é inválido ({e}). Reenvie só o JSON corrigido.");
+            let context = if session.is_some() { "" } else { &ask };
+            let fix = format!("{context}\nCorrija a resposta anterior ({e}). Envie só o JSON completo corrigido.");
             let (text, _) = run(p, model, &fix, session.as_deref(), &[], false, false, Some(timeout), |_| {}).await?;
-            parse::extract_json(&text).map_err(|e| format!("JSON inválido após retry: {e}"))
+            decode(&text).map_err(|e| format!("Resposta inválida após nova tentativa: {e}"))
         }
     }
 }
@@ -292,6 +301,11 @@ hunt_ideas, list_ideas, list_videos, create_videos, update_video, retry_video, s
 add_to_playlist, analytics. \
 Use-as em vez de pedir para o usuário clicar. Comece por hub_status quando o usuário perguntar o que falta. \
 Arquivos anexados chegam como caminhos: leia-os com sua ferramenta de leitura.\n\n\
+## Pensamento profundo\n\
+Antes de agir, raciocine: entenda o objetivo real, pesquise (web, ideias virais, dados do Hub) e compare alternativas. \
+Evite respostas e nomes genéricos: tudo deve ser específico do nicho e do público, com justificativa baseada em dados. \
+Ao criar canais, nomes devem ser inventados e únicos (cheque se já existem no YouTube), com descrição e keywords de SEO específicas. \
+Se uma ferramenta falhar, tente de novo ou corrija o problema antes de reportar erro.\n\n\
 ## Regras\n\
 - Confirme com o usuário antes de schedule_video e antes de create_videos com count > 1 (consome tempo e publica).\n\
 - Em ideias, recomende APENAS vídeos virais do nicho (≥ 10 mil views por padrão ou outlier ≥ 1.5x) lançados há no máximo 2 meses (`max_age_days=60`, padrão de `hunt_ideas` e `list_ideas`). \

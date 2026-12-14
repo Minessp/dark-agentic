@@ -39,7 +39,7 @@ pub struct Idea {
 
 /// Runs yt-dlp and parses one JSON object per output line.
 /// Passes `youtubetab:approximate_date` so search results include approximate publish dates without extra requests.
-async fn ytdlp(args: &[&str]) -> Result<Vec<Value>, String> {
+pub(crate) async fn ytdlp(args: &[&str]) -> Result<Vec<Value>, String> {
     let bin = which::which("yt-dlp").map_err(|_| "yt-dlp não encontrado. Veja Config.")?;
     let fut = tools::command(&bin)
         .args(args)
@@ -56,7 +56,10 @@ async fn ytdlp(args: &[&str]) -> Result<Vec<Value>, String> {
         .await
         .map_err(|_| "yt-dlp demorou demais")?
         .map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    if !out.status.success() && out.stdout.is_empty() {
+        return Err("Falha na consulta ao YouTube pelo yt-dlp".into());
+    }
+    Ok(out.stdout.split(|&byte| byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect())
 }
 
 pub fn median(mut v: Vec<i64>) -> Option<f64> {

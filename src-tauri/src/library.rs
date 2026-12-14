@@ -22,6 +22,7 @@ pub struct Channel {
     pub has_previous_identity: bool,
     pub banner: Option<String>,
     pub avatar: Option<String>,
+    pub watermark: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -59,7 +60,7 @@ pub fn channels(c: &Connection) -> rusqlite::Result<Vec<Channel>> {
             Ok(Channel {
                 id: r.get(0)?, name: r.get(1)?, handle: r.get(2)?, youtube_channel_id: r.get(3)?,
                 identity: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-                subscribers: r.get(5)?, connected: false, has_previous_identity: false, banner: None, avatar: None,
+                subscribers: r.get(5)?, connected: false, has_previous_identity: false, banner: None, avatar: None, watermark: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -107,6 +108,7 @@ pub fn list_channels(app: tauri::AppHandle, db: State<Db>) -> R<Vec<Channel>> {
         let file = |n: &str| Some(dir.join(n)).filter(|p| p.exists()).map(|p| p.display().to_string());
         ch.banner = file("banner.png");
         ch.avatar = file("avatar.png");
+        ch.watermark = file("watermark.png");
     }
     Ok(list)
 }
