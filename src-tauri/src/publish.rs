@@ -153,9 +153,71 @@ pub struct ChannelStats {
     published: i64,
 }
 
+/// Marks any scheduled video whose `publish_at` has passed as `published`.
+pub fn reconcile_scheduled_at(c: &rusqlite::Connection, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<i64>, String> {
+    let rows: Vec<(i64, String)> = {
+        let mut st = c
+            .prepare("SELECT id, publish_at FROM videos WHERE status = 'scheduled' AND publish_at IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|r| r.collect())
+            .map_err(|e| e.to_string())?
+    };
+    let mut promoted = vec![];
+    for (id, at) in rows {
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&at) {
+            if t.with_timezone(&chrono::Utc) <= now {
+                let changed = c
+                    .execute(
+                        "UPDATE videos SET status = 'published', progress = '', updated_at = datetime('now') WHERE id = ?1 AND status = 'scheduled'",
+                        [id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed > 0 {
+                    promoted.push(id);
+                }
+            }
+        }
+    }
+    Ok(promoted)
+}
+
+pub fn reconcile_scheduled(c: &rusqlite::Connection) -> Result<Vec<i64>, String> {
+    reconcile_scheduled_at(c, chrono::Utc::now())
+}
+
+/// Promotes due scheduled videos and notifies the UI when any changed.
+pub fn sync_scheduled_videos(app: &AppHandle) -> Result<Vec<i64>, String> {
+    let promoted = {
+        let db = app.state::<Db>();
+        let c = db.0.lock().unwrap();
+        reconcile_scheduled(&c)?
+    };
+    for &id in &promoted {
+        let _ = app.emit("video_progress", json!({ "id": id, "status": "published", "progress": "", "error": serde_json::Value::Null }));
+    }
+    if let Some(&last) = promoted.last() {
+        let _ = app.emit("videos", last);
+        let _ = app.emit("dashboard", last);
+    }
+    Ok(promoted)
+}
+
+/// Background loop that flips scheduled videos to `published` once `publish_at` arrives.
+pub fn start_scheduled_watcher(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let _ = sync_scheduled_videos(&app);
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+}
+
 #[tauri::command]
 pub fn dashboard(db: State<Db>) -> Result<Vec<ChannelStats>, String> {
     let c = db.0.lock().unwrap();
+    let _ = reconcile_scheduled(&c);
     let since = (chrono::Local::now().date_naive() - chrono::Duration::days(28)).to_string();
     let chans: Vec<(i64, String, Option<i64>)> = {
         let mut st = c.prepare("SELECT id, name, subscribers FROM channels ORDER BY name").map_err(|e| e.to_string())?;
@@ -335,5 +397,27 @@ mod tests {
 
         assert!(resolve_youtube_video_ids(&c, &[2], &[]).is_err(), "unuploaded video must fail clearly");
         assert!(resolve_youtube_video_ids(&c, &[99], &[]).is_err(), "missing video must fail clearly");
+    }
+
+    #[test]
+    fn reconciles_due_scheduled_videos_to_published() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute(
+            "INSERT INTO videos (id, format, status, title, publish_at) VALUES
+                (1, 'long', 'scheduled', 'Past', '2026-12-16T10:00:00Z'),
+                (2, 'long', 'scheduled', 'Future', '2026-12-16T18:00:00Z'),
+                (3, 'long', 'ready', 'Ready', NULL)",
+            [],
+        )
+        .unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let promoted = reconcile_scheduled_at(&c, now).unwrap();
+        assert_eq!(promoted, vec![1]);
+
+        let status = |id: i64| -> String { c.query_row("SELECT status FROM videos WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
+        assert_eq!(status(1), "published");
+        assert_eq!(status(2), "scheduled");
+        assert_eq!(status(3), "ready");
+        assert!(reconcile_scheduled_at(&c, now).unwrap().is_empty());
     }
 }

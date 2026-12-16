@@ -457,6 +457,34 @@ pub fn list_niches(db: State<Db>) -> Result<Vec<String>, String> {
     st.query_map([], |r| r.get(0)).and_then(|rows| rows.collect()).map_err(|e| e.to_string())
 }
 
+fn remove_niche(c: &rusqlite::Connection, niche: &str) -> Result<usize, String> {
+    c.execute("DELETE FROM ideas WHERE niche = ?1", [niche]).map_err(|e| e.to_string())
+}
+
+fn remove_all_niches(c: &rusqlite::Connection) -> Result<usize, String> {
+    c.execute("DELETE FROM ideas", []).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_niche(app: AppHandle, db: State<Db>, niche: String) -> Result<usize, String> {
+    let deleted = {
+        let c = db.0.lock().unwrap();
+        remove_niche(&c, &niche)?
+    };
+    let _ = app.emit("ideas", "");
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub fn clear_niches(app: AppHandle, db: State<Db>) -> Result<usize, String> {
+    let deleted = {
+        let c = db.0.lock().unwrap();
+        remove_all_niches(&c)?
+    };
+    let _ = app.emit("ideas", "");
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +595,26 @@ mod tests {
         let expanded = query_ideas(&c, Some("misterios".into()), Some(180), None, today).unwrap();
         assert_eq!(expanded.len(), 3);
         assert_eq!(expanded[0].video_id, "old_viral");
+    }
+
+    #[test]
+    fn deletes_single_niche_and_clears_all_niches() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute(
+            "INSERT INTO ideas (niche, video_id, title, channel_title, views) VALUES
+             ('ciencia', 'v1', 'A', 'C1', 20000),
+             ('ciencia', 'v2', 'B', 'C1', 30000),
+             ('historia', 'v3', 'C', 'C2', 40000)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(remove_niche(&c, "ciencia").unwrap(), 2);
+        let left: i64 = c.query_row("SELECT count(*) FROM ideas", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+
+        assert_eq!(remove_all_niches(&c).unwrap(), 1);
+        let after_clear: i64 = c.query_row("SELECT count(*) FROM ideas", [], |r| r.get(0)).unwrap();
+        assert_eq!(after_clear, 0);
     }
 }

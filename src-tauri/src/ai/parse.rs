@@ -24,6 +24,8 @@ pub enum Event {
     CliLog(String),
     /// Total context tokens observed on the latest model turn (input + cached).
     Usage(u64),
+    /// Model's context window size in tokens when reported by the CLI.
+    ContextWindow(u64),
     Error(String),
 }
 
@@ -45,6 +47,20 @@ fn context_tokens(usage: &Value) -> Option<u64> {
     let cache_create = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let total = input + cache_read + cache_create;
     (total > 0).then_some(total)
+}
+
+fn context_window_from(v: &Value) -> Option<u64> {
+    for key in ["context_window", "contextWindow", "max_context_tokens", "model_context_window", "context_limit", "max_input_tokens"] {
+        if let Some(n) = v[key].as_u64().filter(|&n| n > 0) {
+            return Some(n);
+        }
+    }
+    if let Some(map) = v["modelUsage"].as_object() {
+        if let Some(max_w) = map.values().filter_map(|m| m["contextWindow"].as_u64().filter(|&n| n > 0)).max() {
+            return Some(max_w);
+        }
+    }
+    None
 }
 
 fn short_path(p: &str) -> String {
@@ -127,6 +143,9 @@ pub fn claude(line: &str) -> Vec<Event> {
             if let Some(tok) = context_tokens(&v["usage"]) {
                 out.push(Event::Usage(tok));
             }
+            if let Some(win) = context_window_from(&v).or_else(|| context_window_from(&v["usage"])) {
+                out.push(Event::ContextWindow(win));
+            }
             if let Some(r) = s(&v["result"]) {
                 if v["is_error"].as_bool() == Some(true) {
                     out.push(Event::Error(r));
@@ -160,6 +179,9 @@ pub fn antigravity(line: &str) -> Vec<Event> {
                     }
                     if let Some(tok) = context_tokens(&st["usage"]) {
                         out.push(Event::Usage(tok));
+                    }
+                    if let Some(win) = context_window_from(&st["usage"]).or_else(|| context_window_from(st)) {
+                        out.push(Event::ContextWindow(win));
                     }
                     out
                 }
@@ -208,6 +230,9 @@ pub fn antigravity(line: &str) -> Vec<Event> {
             if let Some(tok) = context_tokens(&r["usage"]) {
                 out.push(Event::Usage(tok));
             }
+            if let Some(win) = context_window_from(&r["usage"]).or_else(|| context_window_from(r)) {
+                out.push(Event::ContextWindow(win));
+            }
             if r["status"] == "SUCCESS" {
                 out.extend(s(&r["response"]).map(Event::Final));
             } else {
@@ -241,7 +266,16 @@ pub fn codex(line: &str) -> Vec<Event> {
             .map(|name| Event::ToolDone(format_tool_call(name, tool_detail(&item["arguments"]))))
             .into_iter()
             .collect(),
-        Some("turn.completed") => context_tokens(&v["usage"]).map(Event::Usage).into_iter().collect(),
+        Some("turn.completed") => {
+            let mut out = vec![];
+            if let Some(tok) = context_tokens(&v["usage"]) {
+                out.push(Event::Usage(tok));
+            }
+            if let Some(win) = context_window_from(&v["usage"]).or_else(|| context_window_from(&v)) {
+                out.push(Event::ContextWindow(win));
+            }
+            out
+        }
         Some("turn.failed") | Some("error") => {
             vec![Event::Error(s(&v["error"]["message"]).or_else(|| s(&v["message"])).unwrap_or_else(|| "erro do Codex".into()))]
         }
@@ -317,5 +351,18 @@ mod tests {
         let t: T = extract_json("Aqui:\n```json\n{\"a\": 3}\n```").unwrap();
         assert_eq!(t.a, 3);
         assert!(extract_json::<T>("sem json").is_err());
+    }
+
+    #[test]
+    fn extracts_context_window_from_cli_events() {
+        let cl = r#"{"type":"result","result":"ok","usage":{"input_tokens":5000},"modelUsage":{"claude-opus-4-6":{"contextWindow":1000000}}}"#;
+        let evs = claude(cl);
+        assert!(evs.contains(&Event::Usage(5000)));
+        assert!(evs.contains(&Event::ContextWindow(1_000_000)));
+
+        let ag = r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","usage":{"input_tokens":2000,"context_window":1048576}}}"#;
+        let aevs = antigravity(ag);
+        assert!(aevs.contains(&Event::Usage(2000)));
+        assert!(aevs.contains(&Event::ContextWindow(1_048_576)));
     }
 }

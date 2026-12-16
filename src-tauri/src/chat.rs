@@ -58,6 +58,8 @@ static LIVE: LazyLock<Mutex<HashMap<i64, Live>>> = LazyLock::new(Default::defaul
 /// Parallel `(user_msg_id, ai_id)` exchanges completed while a primary session turn was running,
 /// merged into the next session-resuming turn so the session stays aware of what was discussed.
 static PARALLEL_NOTES: LazyLock<Mutex<HashMap<i64, Vec<(i64, i64)>>>> = LazyLock::new(Default::default);
+/// Runtime context window reported by a CLI for a chat, overriding the model heuristic when present.
+static CONTEXT_WINDOWS: LazyLock<Mutex<HashMap<i64, u64>>> = LazyLock::new(Default::default);
 const HISTORY_CHARS: usize = 12_000;
 
 #[derive(Serialize)]
@@ -70,6 +72,7 @@ pub struct ChatRow {
     running: bool,
     running_count: usize,
     context_tokens: i64,
+    context_window: i64,
     has_session: bool,
 }
 
@@ -340,6 +343,7 @@ pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
         }
         map
     };
+    let windows = CONTEXT_WINDOWS.lock().unwrap().clone();
     let c = db.0.lock().unwrap();
     let mut st = c
         .prepare("SELECT id, title, provider, model, updated_at, context_tokens, session IS NOT NULL FROM chats ORDER BY updated_at DESC, id DESC")
@@ -347,16 +351,24 @@ pub fn chat_list(db: State<Db>) -> Result<Vec<ChatRow>, String> {
     let rows = st
         .query_map([], |r| {
             let id: i64 = r.get(0)?;
+            let provider: String = r.get(2)?;
+            let model: Option<String> = r.get(3)?;
             let count = counts.get(&id).copied().unwrap_or(0);
+            let parsed_provider: Provider = serde_json::from_value(json!(&provider)).unwrap_or(Provider::Antigravity);
+            let context_window = windows
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| ai::model_context_window(parsed_provider, model.as_deref())) as i64;
             Ok(ChatRow {
                 id,
                 title: r.get(1)?,
-                provider: r.get(2)?,
-                model: r.get(3)?,
+                provider,
+                model,
                 updated_at: r.get(4)?,
                 running: count > 0,
                 running_count: count,
                 context_tokens: r.get(5)?,
+                context_window,
                 has_session: r.get(6)?,
             })
         })
@@ -372,6 +384,7 @@ pub fn chat_compact(app: AppHandle, id: i64) -> Result<(), String> {
         return Err("Pare as respostas em andamento antes de compactar a conversa".into());
     }
     PARALLEL_NOTES.lock().unwrap().remove(&id);
+    CONTEXT_WINDOWS.lock().unwrap().remove(&id);
     let (provider, session): (String, Option<String>) = {
         let db = app.state::<Db>();
         let c = db.0.lock().unwrap();
@@ -411,6 +424,7 @@ pub fn chat_set_model(db: State<Db>, id: i64, provider: Provider, model: Option<
     if is_running(id) {
         return Err("Pare as respostas em andamento antes de trocar o modelo".into());
     }
+    CONTEXT_WINDOWS.lock().unwrap().remove(&id);
     let c = db.0.lock().unwrap();
     c.execute(
         "UPDATE chats SET session = CASE WHEN provider = ?2 THEN session END, context_tokens = CASE WHEN provider = ?2 THEN context_tokens ELSE 0 END, provider = ?2, model = ?3 WHERE id = ?1",
@@ -433,6 +447,7 @@ pub fn chat_delete(app: AppHandle, id: i64) -> Result<(), String> {
         }
     }
     PARALLEL_NOTES.lock().unwrap().remove(&id);
+    CONTEXT_WINDOWS.lock().unwrap().remove(&id);
     let db = app.state::<Db>();
     db.0.lock().unwrap().execute("DELETE FROM chats WHERE id = ?1", [id]).map_err(err)?;
     changed(&app, id);
@@ -1013,6 +1028,10 @@ async fn run_turn(app: &AppHandle, id: i64, t: Turn) {
             if let Event::Usage(tokens) = ev {
                 let db = app.state::<Db>();
                 let _ = db.0.lock().unwrap().execute("UPDATE chats SET context_tokens = ?2 WHERE id = ?1", params![id, *tokens as i64]);
+                changed(app, id);
+            }
+            if let Event::ContextWindow(win) = ev {
+                CONTEXT_WINDOWS.lock().unwrap().insert(id, *win);
                 changed(app, id);
             }
         }

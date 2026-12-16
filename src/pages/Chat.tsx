@@ -33,6 +33,7 @@ type ChatRow = {
   running: boolean;
   running_count: number;
   context_tokens: number;
+  context_window: number;
   has_session: boolean;
 };
 type ActivityStep = { key: string; label: string; detail?: string | null; state: "running" | "done" | "error" };
@@ -81,6 +82,32 @@ const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const isImagePath = (p: string) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(p);
 const msgsKey = (id: number | null) => ["chat-msgs", id];
 
+type DraftState = { input: string; files: string[] };
+const DRAFTS_KEY = "chat.drafts";
+const draftKey = (id: number | null) => (id == null ? "new" : String(id));
+function loadDrafts(): Record<string, DraftState> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, DraftState>) : {};
+  } catch {
+    return {};
+  }
+}
+function readDraft(id: number | null): DraftState {
+  return loadDrafts()[draftKey(id)] ?? { input: "", files: [] };
+}
+function saveDraft(id: number | null, input: string, files: string[]) {
+  const map = loadDrafts();
+  const key = draftKey(id);
+  if (!input && files.length === 0) delete map[key];
+  else map[key] = { input, files };
+  try {
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 function fileToDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -91,8 +118,12 @@ function fileToDataUrl(file: Blob): Promise<string> {
 }
 
 function formatTokens(n: number): string {
-  if (n >= 1000) return `${Math.round(n / 1000)}k tokens`;
-  return `${n} tokens`;
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return `${n}`;
 }
 
 function formatElapsed(sec: number): string {
@@ -130,8 +161,9 @@ export default function Chat() {
     staleTime: 60_000,
   });
 
-  const [input, setInput] = useState("");
-  const [files, setFiles] = useState<string[]>([]);
+  const [input, setInput] = useState(() => readDraft(current).input);
+  const [files, setFiles] = useState<string[]>(() => readDraft(current).files);
+  const draftOwnerRef = useRef<string>(draftKey(current));
   const [pasteError, setPasteError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pasting, setPasting] = useState(false);
@@ -144,6 +176,20 @@ export default function Chat() {
   const stickToBottomRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const slashListRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const key = draftKey(current);
+    if (draftOwnerRef.current === key) return;
+    draftOwnerRef.current = key;
+    const saved = readDraft(current);
+    setInput(saved.input);
+    setFiles(saved.files);
+  }, [current]);
+
+  useEffect(() => {
+    if (draftOwnerRef.current !== draftKey(current)) return;
+    saveDraft(current, input, files);
+  }, [current, input, files]);
 
   const slashMatch = input.match(/^\/([^\s\n]*)$/);
   const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
@@ -399,6 +445,7 @@ export default function Chat() {
         : sending.every(isImagePath)
           ? "Analise as imagens anexadas."
           : "Analise os arquivos anexados.");
+    if (rawText === undefined) saveDraft(current, "", []);
     let id = current;
     if (id == null) {
       const [p, m] = draft.split("|") as [Provider, string];
@@ -414,6 +461,7 @@ export default function Chat() {
           running: true,
           running_count: 1,
           context_tokens: 0,
+          context_window: provider === "claude" ? 200_000 : provider === "codex" ? 400_000 : 1_000_000,
           has_session: false,
         },
         ...(old ?? []),
@@ -433,6 +481,7 @@ export default function Chat() {
 
   async function remove(c: ChatRow) {
     if (await ask(`Apagar a conversa "${c.title}"?`, { title: "Apagar conversa", kind: "warning" })) {
+      saveDraft(c.id, "", []);
       if (c.id === current) setCurrent(null);
       await invoke("chat_delete", { id: c.id });
     }
@@ -449,7 +498,9 @@ export default function Chat() {
     }
   }
 
-  const heavyContext = (chat?.context_tokens ?? 0) >= 100_000;
+  const contextWindow = chat?.context_window || 200_000;
+  const contextPct = chat && contextWindow > 0 ? Math.min(100, Math.round((chat.context_tokens / contextWindow) * 100)) : 0;
+  const heavyContext = contextPct >= 80;
   const list = msgs.data ?? [];
 
   const sidebarContent = (
@@ -560,10 +611,10 @@ export default function Chat() {
             <div className="ml-auto flex items-center gap-2">
               {chat.context_tokens > 0 && (
                 <span
-                  title="Tamanho atual do contexto enviado ao modelo nesta conversa"
+                  title={`Contexto do modelo: ${formatTokens(chat.context_tokens)} de ${formatTokens(contextWindow)} tokens (${contextPct}%)`}
                   className={`font-mono text-[11px] tabular-nums ${heavyContext ? "text-ember" : "text-mute"}`}
                 >
-                  {formatTokens(chat.context_tokens)}
+                  {formatTokens(chat.context_tokens)} / {formatTokens(contextWindow)} ({contextPct}%)
                   {heavyContext ? " · contexto cheio" : ""}
                 </span>
               )}
