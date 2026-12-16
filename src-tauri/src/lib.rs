@@ -33,6 +33,7 @@ pub fn run() {
             ai::init_workdir();
             chat::cleanup_orphaned(app.handle());
             pipeline::resume_unfinished(app.handle());
+            publish::start_scheduled_watcher(app.handle());
             if let Err(e) = mcp::start(app.handle()) {
                 eprintln!("MCP server off: {e}");
             }
@@ -71,6 +72,8 @@ pub fn run() {
             ideas::hunt_ideas,
             ideas::list_ideas,
             ideas::list_niches,
+            ideas::delete_niche,
+            ideas::clear_niches,
             pipeline::create_videos,
             pipeline::retry_video,
             pipeline::list_videos,

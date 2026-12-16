@@ -45,6 +45,18 @@ mod tests {
         assert!(g[1].orchestrator && g[1].efforts.is_empty() && g[1].id == "gemini-pro-orchestrator-neon");
         assert_eq!(g[2].id, "claude-opus-5-5");
     }
+
+    #[test]
+    fn resolves_model_context_windows() {
+        use super::model_context_window;
+        assert_eq!(model_context_window(Provider::Antigravity, Some("gemini-4-neon-high")), 1_000_000);
+        assert_eq!(model_context_window(Provider::Antigravity, Some("claude-opus-5-5-xhigh")), 200_000);
+        assert_eq!(model_context_window(Provider::Antigravity, Some("gpt-5-codex")), 400_000);
+        assert_eq!(model_context_window(Provider::Claude, Some("opus@max")), 200_000);
+        assert_eq!(model_context_window(Provider::Claude, Some("claude-sonnet-4-6[1m]")), 1_000_000);
+        assert_eq!(model_context_window(Provider::Codex, None), 400_000);
+        assert_eq!(model_context_window(Provider::Antigravity, None), 1_000_000);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -395,6 +407,33 @@ pub async fn list_models(provider: Provider) -> Models {
             default_efforts: all(),
         },
         Provider::Codex => Models { models: vec![], default_efforts: ["low", "medium", "high"].map(String::from).to_vec() },
+    }
+}
+
+/// Default context window (tokens) for a provider/model pair when the CLI does not report it explicitly.
+pub fn model_context_window(provider: Provider, model: Option<&str>) -> u64 {
+    let (id, _) = split_model(model);
+    if let Some(m) = id.map(str::to_lowercase) {
+        if m.contains("1m") {
+            return 1_000_000;
+        }
+        if m.contains("gemini") || m.contains("orchestrator") || m.contains("gpt-4.1") {
+            return 1_000_000;
+        }
+        if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
+            return 200_000;
+        }
+        if m.contains("gpt-5") || m.contains("codex") {
+            return 400_000;
+        }
+        if m.contains("gpt-4o") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+            return 200_000;
+        }
+    }
+    match provider {
+        Provider::Antigravity => 1_000_000,
+        Provider::Claude => 200_000,
+        Provider::Codex => 400_000,
     }
 }
 

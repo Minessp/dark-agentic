@@ -420,6 +420,7 @@ pub fn retry_video(app: AppHandle, id: i64) {
 #[tauri::command]
 pub fn list_videos(app: AppHandle, db: State<Db>) -> Result<Vec<Video>, String> {
     let c = db.0.lock().unwrap();
+    let _ = crate::publish::reconcile_scheduled(&c);
     let mut st = c
         .prepare(
             "SELECT v.id, v.mold_id, m.name, v.channel_id, ch.name, v.format, v.status, v.title, v.description, v.tags,

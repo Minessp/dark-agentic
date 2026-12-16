@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Calendar, Radar, Wand2 } from "lucide-react";
+import { Calendar, Radar, Trash2, Wand2, X } from "lucide-react";
 import { useState } from "react";
 import { Button, Empty, ErrorNote, fmt, Header, input } from "../ui";
 import type { Mold } from "./Moldes";
@@ -86,6 +87,30 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
     },
   });
 
+  const deleteNiche = useMutation({
+    mutationFn: (n: string) => invoke<number>("delete_niche", { niche: n }),
+    onSuccess: (_, n) => {
+      if (filter === n) setFilter(null);
+      qc.invalidateQueries({ queryKey: ["ideas"] });
+      qc.invalidateQueries({ queryKey: ["niches"] });
+    },
+  });
+
+  const clearNiches = useMutation({
+    mutationFn: () => invoke<number>("clear_niches"),
+    onSuccess: () => {
+      setFilter(null);
+      qc.invalidateQueries({ queryKey: ["ideas"] });
+      qc.invalidateQueries({ queryKey: ["niches"] });
+    },
+  });
+
+  async function onClearNiches() {
+    if (clearNiches.isPending) return;
+    if (!(await ask("Remover todos os nichos e ideias salvas?", { title: "Limpar nichos", kind: "warning" }))) return;
+    clearNiches.mutate();
+  }
+
   const minViewsLabel = minViews > 0 ? `+${fmt(minViews)} views ou outlier ≥ 1.5x` : "qualquer contagem de views";
 
   return (
@@ -152,18 +177,49 @@ export default function Ideias({ onProduced }: { onProduced: () => void }) {
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5 sm:px-6 lg:px-7">
         <div className="flex flex-wrap items-center gap-1.5">
-          {!!niches.data?.length &&
-            [null, ...niches.data].map((n) => (
+          {!!niches.data?.length && (
+            <>
               <button
-                key={n ?? "all"}
-                onClick={() => setFilter(n)}
+                onClick={() => setFilter(null)}
                 className={`rounded-full px-2.5 py-0.5 text-[12px] transition-colors ${
-                  filter === n ? "bg-raised font-medium text-fg ring-1 ring-line" : "text-mute hover:text-fg"
+                  filter === null ? "bg-raised font-medium text-fg ring-1 ring-line" : "text-mute hover:text-fg"
                 }`}
               >
-                {n ?? "Todos"}
+                Todos
               </button>
-            ))}
+              {niches.data.map((n) => (
+                <span
+                  key={n}
+                  className={`inline-flex items-center rounded-full text-[12px] transition-colors ${
+                    filter === n ? "bg-raised font-medium text-fg ring-1 ring-line" : "text-mute hover:text-fg"
+                  }`}
+                >
+                  <button onClick={() => setFilter(n)} className="py-0.5 pl-2.5 pr-1">
+                    {n}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteNiche.mutate(n)}
+                    disabled={deleteNiche.isPending}
+                    title={`Remover nicho ${n}`}
+                    aria-label={`Remover nicho ${n}`}
+                    className="rounded-r-full py-0.5 pl-0.5 pr-2 text-mute hover:text-danger disabled:opacity-40"
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() => void onClearNiches()}
+                disabled={clearNiches.isPending}
+                className="ml-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] text-mute transition-colors hover:bg-raised hover:text-danger disabled:opacity-40"
+                title="Remover todos os nichos e ideias salvas"
+              >
+                <Trash2 size={11} /> Limpar nichos
+              </button>
+            </>
+          )}
         </div>
         <div className="flex items-center gap-1.5 text-[12px] text-mute">
           <Calendar size={12} className="text-fg/80" />
