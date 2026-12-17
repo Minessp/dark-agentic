@@ -1,5 +1,6 @@
 mod ai;
 mod chat;
+mod connectors;
 mod db;
 mod google;
 mod ideas;
@@ -55,6 +56,9 @@ pub fn run() {
             ai::list_models,
             secrets::get_settings,
             secrets::save_setting,
+            connectors::list_connectors,
+            connectors::list_connector_models,
+            connectors::test_connector,
             library::list_channels,
             library::create_channel,
             library::delete_channel,

@@ -67,8 +67,38 @@ pub fn setting(c: &Connection, key: &str) -> Option<String> {
 }
 
 /// Secret-backed settings the UI may write but never read back.
-const SECRET_SETTINGS: &[&str] = &["google_client_secret", "pexels_key", "pixabay_key"];
-const PLAIN_SETTINGS: &[&str] = &["google_client_id", "default_llm", "default_model", "chat_auto_approve"];
+const SECRET_SETTINGS: &[&str] = &[
+    "google_client_secret",
+    "pexels_key",
+    "pixabay_key",
+    "conn_elevenlabs_key",
+    "conn_openai_tts_key",
+    "conn_fish_audio_key",
+    "conn_cartesia_key",
+    "conn_playht_key",
+    "conn_higgsfield_key",
+    "conn_google_ai_studio_key",
+    "conn_kling_key",
+    "conn_runway_key",
+    "conn_luma_key",
+    "conn_openrouter_key",
+    "conn_groq_key",
+    "conn_cerebras_key",
+    "conn_mistral_key",
+];
+const PLAIN_SETTINGS: &[&str] = &[
+    "google_client_id",
+    "default_llm",
+    "default_model",
+    "chat_auto_approve",
+    "render_encoder",
+    "connector_tts",
+    "connector_tts_voice",
+    "connector_video",
+    "connector_video_model",
+    "connector_llm",
+    "connector_llm_model",
+];
 
 #[derive(serde::Serialize)]
 pub struct Settings {
@@ -76,6 +106,14 @@ pub struct Settings {
     default_llm: String,
     default_model: String,
     chat_auto_approve: bool,
+    render_encoder: String,
+    gpu_encoder: Option<String>,
+    connector_tts: String,
+    connector_tts_voice: String,
+    connector_video: String,
+    connector_video_model: String,
+    connector_llm: String,
+    connector_llm_model: String,
     has_google_client_secret: bool,
     has_pexels_key: bool,
     has_pixabay_key: bool,
@@ -89,6 +127,14 @@ pub fn get_settings(db: State<Db>) -> Settings {
         default_llm: setting(&c, "default_llm").unwrap_or_else(|| "antigravity".into()),
         default_model: setting(&c, "default_model").unwrap_or_default(),
         chat_auto_approve: setting(&c, "chat_auto_approve").map(|v| v != "false").unwrap_or(true),
+        render_encoder: setting(&c, "render_encoder").unwrap_or_else(|| "auto".into()),
+        gpu_encoder: crate::tools::detect_gpu_encoder().map(str::to_owned),
+        connector_tts: setting(&c, "connector_tts").unwrap_or_else(|| "edge".into()),
+        connector_tts_voice: setting(&c, "connector_tts_voice").unwrap_or_default(),
+        connector_video: setting(&c, "connector_video").unwrap_or_else(|| "stock".into()),
+        connector_video_model: setting(&c, "connector_video_model").unwrap_or_default(),
+        connector_llm: setting(&c, "connector_llm").unwrap_or_else(|| "cli".into()),
+        connector_llm_model: setting(&c, "connector_llm_model").unwrap_or_default(),
         has_google_client_secret: has(&c, "google_client_secret"),
         has_pexels_key: has(&c, "pexels_key"),
         has_pixabay_key: has(&c, "pixabay_key"),

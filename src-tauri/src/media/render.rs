@@ -9,6 +9,47 @@ pub struct Frame {
     pub h: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl RenderMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Self::Gpu,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Returns the preferred encoder (GPU if available and allowed) and whether CPU fallback should run on failure.
+fn pick_encoder(mode: RenderMode) -> (&'static str, bool) {
+    match mode {
+        RenderMode::Cpu => ("libx264", false),
+        RenderMode::Auto | RenderMode::Gpu => match tools::detect_gpu_encoder() {
+            Some(gpu) => (gpu, true),
+            None => ("libx264", false),
+        },
+    }
+}
+
+fn encoder_args(codec: &str, final_pass: bool) -> &'static [&'static str] {
+    match codec {
+        "h264_nvenc" if final_pass => &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+        "h264_nvenc" => &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+        "h264_qsv" if final_pass => &["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "23"],
+        "h264_qsv" => &["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "21"],
+        "h264_amf" if final_pass => &["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
+        "h264_amf" => &["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"],
+        _ if final_pass => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"],
+        _ => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"],
+    }
+}
+
 impl Frame {
     pub fn for_format(short: bool) -> Self {
         if short { Frame { w: 1080, h: 1920 } } else { Frame { w: 1920, h: 1080 } }
@@ -122,9 +163,19 @@ pub async fn join_audio(dir: &Path, files: &[String], out: &str) -> Result<(), S
     ffmpeg(dir, &["-f", "concat", "-safe", "0", "-i", "audio.txt", "-c:a", "aac", "-b:a", "160k", out]).await
 }
 
-/// One still image turned into a `dur`-second moving shot.
-pub async fn shot(dir: &Path, img: &str, dur: f64, f: &Frame, zoom_in: bool, strength: f64, out: &str) -> Result<(), String> {
+/// One still image turned into a `dur`-second moving shot, using GPU when available with CPU fallback.
+pub async fn shot(
+    dir: &Path,
+    img: &str,
+    dur: f64,
+    f: &Frame,
+    zoom_in: bool,
+    strength: f64,
+    out: &str,
+    mode: RenderMode,
+) -> Result<(), String> {
     let frames = (dur * 30.0).ceil().max(1.0) as u32;
+    let frames_s = frames.to_string();
     let (bw, bh) = (f.w * 3 / 2, f.h * 3 / 2); // oversample: smooth sub-pixel zoom
     let z = if zoom_in { format!("1+{strength}*on/{frames}") } else { format!("1+{strength}-{strength}*on/{frames}") };
     let vf = format!(
@@ -133,10 +184,22 @@ zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps=30,f
         w = f.w,
         h = f.h
     );
-    ffmpeg(dir, &["-loop", "1", "-framerate", "30", "-i", img, "-vf", &vf, "-frames:v", &frames.to_string(), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out]).await
+    let build_args = |codec: &str| {
+        let mut args = vec!["-loop", "1", "-framerate", "30", "-i", img, "-vf", &vf, "-frames:v", &frames_s];
+        args.extend_from_slice(encoder_args(codec, false));
+        args.push(out);
+        args
+    };
+    let (codec, fallback_cpu) = pick_encoder(mode);
+    match ffmpeg(dir, &build_args(codec)).await {
+        Ok(()) => Ok(()),
+        Err(_) if fallback_cpu => ffmpeg(dir, &build_args("libx264")).await,
+        Err(e) => Err(e),
+    }
 }
 
 /// Concats shots, burns captions and adds narration in a single encode, reporting live percentage.
+/// Uses GPU when available and automatically falls back to CPU (`libx264`) if hardware encoding fails.
 pub async fn finish(
     dir: &Path,
     shots: &[String],
@@ -144,21 +207,27 @@ pub async fn finish(
     ass: &str,
     out: &str,
     total_secs: f64,
-    on_pct: impl FnMut(u8),
+    mode: RenderMode,
+    mut on_pct: impl FnMut(u8),
 ) -> Result<(), String> {
     let list: String = shots.iter().map(|s| format!("file '{s}'\n")).collect();
     std::fs::write(dir.join("shots.txt"), list).map_err(|e| e.to_string())?;
-    ffmpeg_with_progress(
-        dir,
-        &[
-            "-f", "concat", "-safe", "0", "-i", "shots.txt", "-i", audio, "-vf", &format!("subtitles={ass}"),
-            "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "copy",
-            "-shortest", "-movflags", "+faststart", out,
-        ],
-        total_secs,
-        on_pct,
-    )
-    .await
+    let vf = format!("subtitles={ass}");
+    let build_args = |codec: &str| {
+        let mut args = vec![
+            "-f", "concat", "-safe", "0", "-i", "shots.txt", "-i", audio, "-vf", &vf,
+            "-map", "0:v", "-map", "1:a",
+        ];
+        args.extend_from_slice(encoder_args(codec, true));
+        args.extend_from_slice(&["-c:a", "copy", "-shortest", "-movflags", "+faststart", out]);
+        args
+    };
+    let (codec, fallback_cpu) = pick_encoder(mode);
+    match ffmpeg_with_progress(dir, &build_args(codec), total_secs, &mut on_pct).await {
+        Ok(()) => Ok(()),
+        Err(_) if fallback_cpu => ffmpeg_with_progress(dir, &build_args("libx264"), total_secs, &mut on_pct).await,
+        Err(e) => Err(e),
+    }
 }
 
 fn ts(t: f64) -> String {

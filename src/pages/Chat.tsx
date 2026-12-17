@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { ModelPicker, PROVIDER_LABEL, type Provider } from "../ModelPicker";
+import { useSettings } from "./Config";
 import { fileUrl } from "../ui";
 
 type ChatRow = {
@@ -140,8 +141,12 @@ export default function Chat() {
     queryFn: () => invoke<ChatRow[]>("chat_list"),
     refetchInterval: (q) => (q.state.data?.some((c) => c.running) ? 2000 : false),
   });
+  const settings = useSettings();
+  const appDefaultDraft = `${settings.data?.default_llm ?? "antigravity"}|${settings.data?.default_model ?? ""}`;
   const [current, setCurrent] = useState<number | null>(() => Number(localStorage.getItem("chat.current")) || null);
-  const [draft, setDraft] = useState(() => localStorage.getItem("chat.model") ?? "antigravity|");
+  const [draftOverride, setDraftOverride] = useState<string | null>(null);
+  const draft = draftOverride ?? appDefaultDraft;
+  const setDraft = (v: string) => setDraftOverride(v);
   const [historyOpen, setHistoryOpen] = useState(false);
   const chat = chats.data?.find((c) => c.id === current);
   const running = !!chat?.running;
