@@ -84,6 +84,45 @@ fn best_ffmpeg() -> Option<PathBuf> {
     .clone()
 }
 
+/// Probes hardware H.264 encoders (NVENC, QSV, AMF) with a 1-frame test encode so drivers/GPUs
+/// are verified for real. Cached for the process lifetime.
+pub fn detect_gpu_encoder() -> Option<&'static str> {
+    static GPU: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *GPU.get_or_init(|| {
+        let ffmpeg = best_ffmpeg()?;
+        let mut list_cmd = std::process::Command::new(&ffmpeg);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut list_cmd, 0x0800_0000);
+        let encoders = list_cmd
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+
+        for enc in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+            if !encoders.contains(enc) {
+                continue;
+            }
+            let mut probe = std::process::Command::new(&ffmpeg);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut probe, 0x0800_0000);
+            let ok = probe
+                .args([
+                    "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04",
+                    "-frames:v", "1", "-c:v", enc, "-f", "null", "-",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok {
+                return Some(enc);
+            }
+        }
+        None
+    })
+}
+
 /// Finds a tool by id: PATH first, then known install locations.
 pub fn resolve(id: &str) -> Option<PathBuf> {
     match id {

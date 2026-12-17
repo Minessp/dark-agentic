@@ -22,9 +22,29 @@ type Settings = {
   default_llm: Provider;
   default_model: string;
   chat_auto_approve: boolean;
+  render_encoder: "auto" | "gpu" | "cpu";
+  gpu_encoder: string | null;
+  connector_tts: string;
+  connector_tts_voice: string;
+  connector_video: string;
+  connector_video_model: string;
+  connector_llm: string;
+  connector_llm_model: string;
   has_google_client_secret: boolean;
   has_pexels_key: boolean;
   has_pixabay_key: boolean;
+};
+
+type ConnectorStatus = {
+  id: string;
+  area: "tts" | "video" | "llm";
+  name: string;
+  badge: string;
+  description: string;
+  requires_key: boolean;
+  has_key: boolean;
+  default_model: string;
+  docs_url: string;
 };
 
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: () => invoke<Settings>("get_settings") });
@@ -51,6 +71,8 @@ export default function Config() {
       <Section title="IA por assinatura" tools={tools.data?.filter((t) => t.kind === "ai")} loading={!tools.data} />
       <AiDefault />
       <Section title="Mídia" tools={tools.data?.filter((t) => t.kind === "media")} loading={!tools.data} />
+      <RenderGpuSection />
+      <ConnectorsSection />
       <Keys />
       <GoogleGuide />
     </div>
@@ -270,5 +292,337 @@ function Row({ t }: { t: ToolStatus }) {
         </button>
       )}
     </div>
+  );
+}
+
+const GPU_LABELS: Record<string, string> = {
+  h264_nvenc: "NVIDIA NVENC",
+  h264_qsv: "Intel Quick Sync (QSV)",
+  h264_amf: "AMD AMF",
+};
+
+function RenderGpuSection() {
+  const qc = useQueryClient();
+  const settings = useSettings();
+  const mode = settings.data?.render_encoder ?? "auto";
+  const gpu = settings.data?.gpu_encoder ?? null;
+
+  const save = useMutation({
+    mutationFn: (value: "auto" | "gpu" | "cpu") => invoke("save_setting", { key: "render_encoder", value }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
+  });
+
+  const options: { id: "auto" | "gpu" | "cpu"; label: string; desc: string }[] = [
+    { id: "auto", label: "Automático (GPU → CPU)", desc: "Usa GPU quando disponível; cai para CPU (libx264) se falhar." },
+    { id: "gpu", label: "Priorizar GPU", desc: "Força encoder de hardware com fallback automático para CPU em erro." },
+    { id: "cpu", label: "Apenas CPU (libx264)", desc: "Mais lento, máxima compatibilidade e compressão previsível." },
+  ];
+
+  return (
+    <section className="mb-8">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <SectionHeading>Renderização de Vídeo (GPU + Fallback CPU)</SectionHeading>
+        <span className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${gpu ? "border-success/40 bg-success/10 text-success" : "border-line bg-raised text-mute"}`}>
+          {gpu ? `GPU detectada: ${GPU_LABELS[gpu] ?? gpu}` : "Sem GPU compatível · CPU libx264"}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-line bg-panel p-4 sm:grid-cols-3">
+        {options.map((opt) => {
+          const active = mode === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => save.mutate(opt.id)}
+              className={`flex flex-col gap-1 rounded-md border p-3 text-left transition ${
+                active ? "border-ember bg-ember/10" : "border-line bg-raised/40 hover:border-fg/30"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-semibold text-fg">{opt.label}</span>
+                {active && <Check size={13} className="text-ember" />}
+              </div>
+              <span className="text-[11.5px] leading-relaxed text-mute">{opt.desc}</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+const CONNECTOR_SECRET_KEYS: Record<string, string> = {
+  gemini_tts: "conn_google_ai_studio_key",
+  elevenlabs: "conn_elevenlabs_key",
+  openai_tts: "conn_openai_tts_key",
+  fish_audio: "conn_fish_audio_key",
+  cartesia: "conn_cartesia_key",
+  playht: "conn_playht_key",
+  higgsfield: "conn_higgsfield_key",
+  google_veo: "conn_google_ai_studio_key",
+  kling: "conn_kling_key",
+  runway: "conn_runway_key",
+  luma: "conn_luma_key",
+  openrouter: "conn_openrouter_key",
+  groq: "conn_groq_key",
+  google_ai_studio: "conn_google_ai_studio_key",
+  cerebras: "conn_cerebras_key",
+  mistral: "conn_mistral_key",
+};
+
+function ConnectorsSection() {
+  const qc = useQueryClient();
+  const settings = useSettings();
+  const connectors = useQuery({
+    queryKey: ["connectors"],
+    queryFn: () => invoke<ConnectorStatus[]>("list_connectors"),
+  });
+  const [area, setArea] = useState<"llm" | "tts" | "video">("llm");
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [modelDraft, setModelDraft] = useState("");
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; msg: string }>>({});
+
+  const testConn = useMutation({
+    mutationFn: async (id: string) => {
+      const msg = await invoke<string>("test_connector", { connectorId: id });
+      return { id, msg };
+    },
+    onSuccess: ({ id, msg }) => {
+      setTestResults((r) => ({ ...r, [id]: { ok: true, msg } }));
+      if (id === activeId) qc.invalidateQueries({ queryKey: ["connector_models", activeId] });
+    },
+    onError: (err, id) => {
+      setTestResults((r) => ({ ...r, [id]: { ok: false, msg: String(err) } }));
+    },
+  });
+
+  const s = settings.data;
+  const activeId =
+    area === "llm" ? (s?.connector_llm ?? "cli") : area === "tts" ? (s?.connector_tts ?? "edge") : (s?.connector_video ?? "stock");
+  const activeModel =
+    area === "llm"
+      ? (s?.connector_llm_model ?? "")
+      : area === "tts"
+        ? (s?.connector_tts_voice ?? "")
+        : (s?.connector_video_model ?? "");
+
+  useEffect(() => setModelDraft(activeModel), [area, activeModel]);
+
+  const selectConnector = useMutation({
+    mutationFn: async (id: string) => {
+      const settingKey = area === "llm" ? "connector_llm" : area === "tts" ? "connector_tts" : "connector_video";
+      await invoke("save_setting", { key: settingKey, value: id });
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
+  });
+
+  const saveModel = useMutation({
+    mutationFn: async () => {
+      const settingKey = area === "llm" ? "connector_llm_model" : area === "tts" ? "connector_tts_voice" : "connector_video_model";
+      await invoke("save_setting", { key: settingKey, value: modelDraft });
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["settings"] }),
+  });
+
+  const saveKey = useMutation({
+    mutationFn: async ({ id, val }: { id: string; val: string }) => {
+      const secretKey = CONNECTOR_SECRET_KEYS[id];
+      if (!secretKey) return;
+      await invoke("save_setting", { key: secretKey, value: val });
+    },
+    onSuccess: (_, vars) => {
+      setKeyDrafts((d) => ({ ...d, [vars.id]: "" }));
+      qc.invalidateQueries({ queryKey: ["connectors"] });
+    },
+  });
+
+  const items = (connectors.data ?? []).filter((c) => c.area === area);
+  const selectedDef = items.find((c) => c.id === activeId);
+
+  const remoteModels = useQuery({
+    queryKey: ["connector_models", activeId, selectedDef?.has_key],
+    queryFn: () => invoke<string[]>("list_connector_models", { connectorId: activeId }),
+    enabled: Boolean(selectedDef?.requires_key && selectedDef?.has_key),
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const tabs: { id: "llm" | "tts" | "video"; label: string }[] = [
+    { id: "llm", label: "Roteiro / Router Free" },
+    { id: "tts", label: "Voz / Narração (TTS)" },
+    { id: "video", label: "Vídeo / Visuais" },
+  ];
+
+  return (
+    <section className="mb-8">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <SectionHeading>Conectores externos (Produção, Voz e Vídeo)</SectionHeading>
+        <div className="flex rounded-md border border-line bg-panel p-0.5 text-[12px]">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setArea(t.id)}
+              className={`rounded px-2.5 py-1 transition ${area === t.id ? "bg-raised font-medium text-fg" : "text-mute hover:text-fg"}`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-line bg-panel p-4">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          {items.map((c) => {
+            const active = activeId === c.id;
+            const draft = keyDrafts[c.id] ?? "";
+            return (
+              <div
+                key={c.id}
+                className={`flex flex-col justify-between gap-2.5 rounded-md border p-3 transition ${
+                  active ? "border-ember bg-ember/10" : "border-line bg-raised/35"
+                }`}
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => selectConnector.mutate(c.id)}
+                      className="text-left text-[13px] font-semibold text-fg hover:text-ember"
+                    >
+                      {c.name}
+                    </button>
+                    <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] text-mute">{c.badge}</span>
+                  </div>
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-mute">{c.description}</p>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  {c.requires_key && (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          className={`${input} h-7 flex-1 text-[11.5px]`}
+                          placeholder={c.has_key ? "Chave salva (digite para trocar)" : "Cole a API key"}
+                          value={draft}
+                          onChange={(e) => setKeyDrafts((d) => ({ ...d, [c.id]: e.target.value }))}
+                        />
+                        <Button
+                          type="button"
+                          disabled={!draft.trim()}
+                          busy={saveKey.isPending}
+                          onClick={() => saveKey.mutate({ id: c.id, val: draft })}
+                        >
+                          Salvar
+                        </Button>
+                        <Button
+                          type="button"
+                          disabled={!c.has_key}
+                          busy={testConn.isPending && testConn.variables === c.id}
+                          onClick={() => testConn.mutate(c.id)}
+                        >
+                          Testar
+                        </Button>
+                      </div>
+                      {testResults[c.id] && (
+                        <span className={`truncate text-[11px] ${testResults[c.id].ok ? "text-success" : "text-danger"}`}>
+                          {testResults[c.id].msg}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => selectConnector.mutate(c.id)}
+                      className={`inline-flex items-center gap-1 text-[11.5px] font-medium ${
+                        active ? "text-ember" : "text-mute hover:text-fg"
+                      }`}
+                    >
+                      {active ? (
+                        <>
+                          <Check size={12} /> Ativo na produção
+                        </>
+                      ) : (
+                        "Usar na produção"
+                      )}
+                    </button>
+                    {c.docs_url && (
+                      <button
+                        type="button"
+                        onClick={() => openUrl(c.docs_url)}
+                        className="inline-flex items-center gap-1 text-[11px] text-mute hover:text-fg"
+                      >
+                        API <ExternalLink size={10} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {selectedDef && selectedDef.requires_key && (
+          <div className="mt-3 flex flex-col gap-2 border-t border-line pt-3">
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11.5px] text-mute">
+                <span>
+                  {area === "tts" ? "Modelo / Voice ID" : "Modelo"} ({selectedDef.name})
+                </span>
+                <input
+                  list={`models-${activeId}`}
+                  className={`${input} font-mono text-[12px]`}
+                  placeholder={
+                    remoteModels.data?.length
+                      ? `Escolha um dos ${remoteModels.data.length} modelos da API ou digite…`
+                      : "Digite o ID do modelo desejado ou clique em Buscar da API"
+                  }
+                  value={modelDraft}
+                  onChange={(e) => setModelDraft(e.target.value)}
+                />
+                <datalist id={`models-${activeId}`}>
+                  {(remoteModels.data ?? []).map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </label>
+              <Button
+                type="button"
+                disabled={!selectedDef.has_key}
+                busy={remoteModels.isFetching}
+                onClick={() => remoteModels.refetch()}
+              >
+                <RefreshCw size={12} /> Buscar da API
+              </Button>
+              <Button type="button" variant="primary" onClick={() => saveModel.mutate()} busy={saveModel.isPending}>
+                Aplicar
+              </Button>
+            </div>
+            {remoteModels.data && remoteModels.data.length > 0 && (
+              <div className="flex items-center gap-2">
+                <select
+                  className={`${input} h-7 flex-1 font-mono text-[11.5px]`}
+                  value={remoteModels.data.includes(modelDraft) ? modelDraft : ""}
+                  onChange={(e) => {
+                    if (e.target.value) setModelDraft(e.target.value);
+                  }}
+                >
+                  <option value="">Selecionar modelo retornado ao vivo pela API ({remoteModels.data.length})…</option>
+                  {remoteModels.data.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {remoteModels.isError && (
+              <span className="text-[11px] text-danger">Não foi possível listar modelos: {String(remoteModels.error)}</span>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
